@@ -1,5 +1,7 @@
 # llm-server
 
+[![CI](https://github.com/TanKaizokuO/llm-server/actions/workflows/ci.yml/badge.svg)](https://github.com/TanKaizokuO/llm-server/actions/workflows/ci.yml)
+
 A lightweight Supervisor for local LLMs: point it at a folder of GGUF files and
 it will serve them over the Ollama and OpenAI HTTP APIs, running `llama-server` as a
 child process. It never performs inference itself.

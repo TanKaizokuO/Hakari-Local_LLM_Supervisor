@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/llm-server/internal/httpserve"
+	"github.com/TanKaizokuO/hakari/internal/httpserve"
 )
 
 func okHandler() http.Handler {

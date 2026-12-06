@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/llm-server/internal/gguf"
+	"github.com/TanKaizokuO/hakari/internal/gguf"
 )
 
 func createTestModelFile(t *testing.T, dir, filename string) string {
@@ -157,7 +157,7 @@ func TestRunCLI_MaxInstancesFlag(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runCLI(ctx, []string{"llm-server", "-addr", "127.0.0.1:0", "-max-instances", "2", tmpDir}, os.Stdout)
+		errCh <- runCLI(ctx, []string{"hakari", "-addr", "127.0.0.1:0", "-max-instances", "2", tmpDir}, os.Stdout)
 	}()
 
 	time.Sleep(50 * time.Millisecond)
@@ -182,7 +182,7 @@ func TestRunCLI_SlotsFlag(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runCLI(ctx, []string{"llm-server", "-addr", "127.0.0.1:0", "-slots", "4", tmpDir}, os.Stdout)
+		errCh <- runCLI(ctx, []string{"hakari", "-addr", "127.0.0.1:0", "-slots", "4", tmpDir}, os.Stdout)
 	}()
 
 	time.Sleep(50 * time.Millisecond)
@@ -212,7 +212,7 @@ func TestInspectSubcommand_ValidGGUF(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	args := []string{"llm-server", "inspect", ggufPath}
+	args := []string{"hakari", "inspect", ggufPath}
 	if err := runCLI(context.Background(), args, &buf); err != nil {
 		t.Fatalf("unexpected error running inspect: %v", err)
 	}
@@ -243,7 +243,7 @@ func TestInspectSubcommand_JSONOutput(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	args := []string{"llm-server", "inspect", "-json", ggufPath}
+	args := []string{"hakari", "inspect", "-json", ggufPath}
 	if err := runCLI(context.Background(), args, &buf); err != nil {
 		t.Fatalf("unexpected error running inspect -json: %v", err)
 	}
@@ -266,7 +266,7 @@ func TestInspectSubcommand_JSONOutput(t *testing.T) {
 
 func TestInspectSubcommand_MissingFile(t *testing.T) {
 	var buf bytes.Buffer
-	args := []string{"llm-server", "inspect", "nonexistent.gguf"}
+	args := []string{"hakari", "inspect", "nonexistent.gguf"}
 	err := runCLI(context.Background(), args, &buf)
 	if err == nil {
 		t.Fatal("expected error for nonexistent file, got nil")
@@ -275,7 +275,7 @@ func TestInspectSubcommand_MissingFile(t *testing.T) {
 
 func TestInspectSubcommand_MissingArgs(t *testing.T) {
 	var buf bytes.Buffer
-	args := []string{"llm-server", "inspect"}
+	args := []string{"hakari", "inspect"}
 	err := runCLI(context.Background(), args, &buf)
 	if err == nil {
 		t.Fatal("expected usage error for inspect with no arguments, got nil")

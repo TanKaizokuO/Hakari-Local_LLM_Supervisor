@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/llm-server/internal/host"
+	"github.com/TanKaizokuO/hakari/internal/host"
 )
 
 func TestFakeHost_BudgetAndFingerprint(t *testing.T) {

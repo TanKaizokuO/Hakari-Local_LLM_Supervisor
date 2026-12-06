@@ -2,7 +2,7 @@
 
 **Date:** 2026-08-04
 
-This document captures the competitive landscape and technical research that shaped the `llm-server` product thesis.
+This document captures the competitive landscape and technical research that shaped the `hakari` product thesis.
 
 ## 1. The Graveyard (Why Cortex.cpp died)
 The most cautionary tale in this space is `cortex.cpp` (archived Jul 2025 at 2.8k stars). It was built by a funded team to be exactly what we originally envisioned: an Ollama alternative wrapping `llama.cpp` with zero-config pulls and an OpenAI API. 
@@ -25,6 +25,6 @@ Static GGUF metadata is notoriously brittle for estimating VRAM requirements. Ev
 
 **LocalAI's Approach:** Uses `gpustack/gguf-parser-go`, but wraps the estimator in panic handlers and applies a flat 20% VRAM headroom because the math cannot account for the compute buffer or allocator fragmentation.
 
-**Our Thesis:** `llm-server` will not guess. It will use **Empirical Tuning**. On the first request for a model, the supervisor will spin up a test `llama-server` process, binary-search the boundary flags (e.g., `-ngl`), measure the actual allocation, and cache the result against a hardware fingerprint. 
+**Our Thesis:** `hakari` will not guess. It will use **Empirical Tuning**. On the first request for a model, the supervisor will spin up a test `llama-server` process, binary-search the boundary flags (e.g., `-ngl`), measure the actual allocation, and cache the result against a hardware fingerprint. 
 
 We win by acknowledging the math is impossible and building an elegant supervisor loop to measure reality instead.

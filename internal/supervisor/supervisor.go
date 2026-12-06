@@ -1,4 +1,4 @@
-// Package supervisor implements the llm-server Supervisor: the daemon that
+// Package supervisor implements the hakari Supervisor: the daemon that
 // discovers Models, supervises llama-server Instances, and proxies the Ollama
 // and OpenAI HTTP surfaces onto them.
 //
@@ -26,7 +26,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/TanKaizokuO/llm-server/internal/host"
+	"github.com/TanKaizokuO/hakari/internal/host"
 )
 
 const (
@@ -962,7 +962,7 @@ func (s *Supervisor) Close() error {
 
 // handleHealth reports that the Supervisor process itself is up and able to
 // accept requests. It is deliberately independent of any Model: a process
-// supervisor managing llm-server needs to know that the daemon is alive, not
+// supervisor managing hakari needs to know that the daemon is alive, not
 // that some Model happens to be resident.
 func (s *Supervisor) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
@@ -1053,7 +1053,7 @@ func (s *Supervisor) handleV1Models(w http.ResponseWriter, r *http.Request) {
 			ID:      m.ID,
 			Object:  "model",
 			Created: m.ModTime.Unix(),
-			OwnedBy: "llm-server",
+			OwnedBy: "hakari",
 		})
 	}
 

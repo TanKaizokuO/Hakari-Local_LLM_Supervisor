@@ -1,4 +1,4 @@
-// Command llm-server runs the Supervisor daemon or utility subcommands.
+// Command hakari runs the Supervisor daemon or utility subcommands.
 package main
 
 import (
@@ -8,10 +8,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/TanKaizokuO/llm-server/internal/gguf"
-	"github.com/TanKaizokuO/llm-server/internal/host"
-	"github.com/TanKaizokuO/llm-server/internal/httpserve"
-	"github.com/TanKaizokuO/llm-server/internal/supervisor"
+	"github.com/TanKaizokuO/hakari/internal/gguf"
+	"github.com/TanKaizokuO/hakari/internal/host"
+	"github.com/TanKaizokuO/hakari/internal/httpserve"
+	"github.com/TanKaizokuO/hakari/internal/supervisor"
 	"io"
 	"log/slog"
 	"os"
@@ -91,7 +91,7 @@ func runInspect(args []string, stdout io.Writer) error {
 	}
 
 	if fs.NArg() < 1 {
-		return errors.New("usage: llm-server inspect [-json] <file.gguf>")
+		return errors.New("usage: hakari inspect [-json] <file.gguf>")
 	}
 
 	filePath := fs.Arg(0)

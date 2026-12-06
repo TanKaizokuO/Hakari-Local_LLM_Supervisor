@@ -1,5 +1,5 @@
 // Package host defines the Host boundary — the single injected boundary in the
-// llm-server codebase.
+// hakari codebase.
 //
 // Host represents the physical machine: its hardware fingerprint, accelerator
 // budget, and child subprocess supervision. Everything above Host is
@@ -95,7 +95,7 @@ type Instance interface {
 }
 
 // Host represents the physical machine: hardware fingerprint and subprocess supervision.
-// It is the single injected boundary in the llm-server codebase.
+// It is the single injected boundary in the hakari codebase.
 type Host interface {
 	// Fingerprint returns a stable hardware identifier.
 	Fingerprint() string

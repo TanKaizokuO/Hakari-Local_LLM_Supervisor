@@ -6,9 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"github.com/TanKaizokuO/llm-server/internal/gguf"
-	"github.com/TanKaizokuO/llm-server/internal/host"
-	"github.com/TanKaizokuO/llm-server/internal/supervisor"
+	"github.com/TanKaizokuO/hakari/internal/gguf"
+	"github.com/TanKaizokuO/hakari/internal/host"
+	"github.com/TanKaizokuO/hakari/internal/supervisor"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -292,8 +292,8 @@ func TestDiscovery_RecursiveScanShardsProjectorsCorruptFiles(t *testing.T) {
 		if m.Object != "model" {
 			t.Errorf("data[%d].object = %q, want 'model'", i, m.Object)
 		}
-		if m.OwnedBy != "llm-server" {
-			t.Errorf("data[%d].owned_by = %q, want 'llm-server'", i, m.OwnedBy)
+		if m.OwnedBy != "hakari" {
+			t.Errorf("data[%d].owned_by = %q, want 'hakari'", i, m.OwnedBy)
 		}
 
 		// Ensure Ollama and OpenAI surfaces report identical model IDs in order

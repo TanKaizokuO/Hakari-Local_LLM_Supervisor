@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/TanKaizokuO/llm-server/internal/supervisor"
+	"github.com/TanKaizokuO/hakari/internal/supervisor"
 )
 
 // TestConventionalModelDirs_UsesExplicitRoots tests that all conventional

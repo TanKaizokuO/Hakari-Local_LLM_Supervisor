@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/llm-server/internal/host"
-	"github.com/TanKaizokuO/llm-server/internal/supervisor"
+	"github.com/TanKaizokuO/hakari/internal/host"
+	"github.com/TanKaizokuO/hakari/internal/supervisor"
 )
 
 func TestRegistry_Tuning_Convergence(t *testing.T) {

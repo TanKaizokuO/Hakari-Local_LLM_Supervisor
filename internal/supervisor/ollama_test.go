@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/llm-server/internal/host"
-	"github.com/TanKaizokuO/llm-server/internal/supervisor"
+	"github.com/TanKaizokuO/hakari/internal/host"
+	"github.com/TanKaizokuO/hakari/internal/supervisor"
 )
 
 func TestOllamaChat_StreamingAndTerminalStats(t *testing.T) {

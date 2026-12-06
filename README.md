@@ -1,6 +1,6 @@
-# llm-server
+# hakari
 
-[![CI](https://github.com/TanKaizokuO/llm-server/actions/workflows/ci.yml/badge.svg)](https://github.com/TanKaizokuO/llm-server/actions/workflows/ci.yml)
+[![CI](https://github.com/TanKaizokuO/hakari/actions/workflows/ci.yml/badge.svg)](https://github.com/TanKaizokuO/hakari/actions/workflows/ci.yml)
 
 A lightweight Supervisor for local LLMs: point it at a folder of GGUF files and
 it will serve them over the Ollama and OpenAI HTTP APIs, running `llama-server` as a
@@ -43,8 +43,8 @@ wrapper. Concretely:
 ## Build and run
 
 ```sh
-CGO_ENABLED=0 go build -o llm-server ./cmd/llm-server
-./llm-server -addr 127.0.0.1:11434 -tuning-cache tuning.json /path/to/models
+CGO_ENABLED=0 go build -o hakari ./cmd/hakari
+./hakari -addr 127.0.0.1:11434 -tuning-cache tuning.json /path/to/models
 ```
 
 With no directories given on the command line, the Supervisor still scans
@@ -60,7 +60,7 @@ directory).
 - `GET /v1/tuning` (or `GET /api/tuning`) exposes tuning state and cache contents.
 - `POST /v1/tuning/reset` (or `DELETE /v1/tuning`) forces re-measurement of a model (`?model=ref`) or all models.
 - `POST /v1/rescan` (or `POST /api/rescan`) re-scans the configured directories on demand; a newly dropped GGUF also becomes servable automatically on the `-rescan-interval` timer, with no restart required either way.
-- `llm-server inspect [-json] <file.gguf>` displays GGUF metadata header fields.
+- `hakari inspect [-json] <file.gguf>` displays GGUF metadata header fields.
 
 ### Configuration file
 

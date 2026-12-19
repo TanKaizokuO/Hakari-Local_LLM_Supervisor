@@ -407,7 +407,7 @@ type realInstance struct {
 	mu        sync.Mutex
 	exitErr   error
 	stopped   bool
-	stderrBuf bytes.Buffer
+	stderrBuf tailBuffer
 	oomSeen   bool
 	vramObs   int64
 }
@@ -420,40 +420,89 @@ var vramRegexes = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)VRAM\s+buffer\s+size\s*=\s*([\d.]+)\s*(MiB|GiB|B)`),
 }
 
+// maxStderrTail is how much of the child's stderr is retained: the most
+// recent bytes, which are the ones that explain a crash.
+const maxStderrTail = 64 * 1024
+
+// stderrReadChunk is the read buffer size. Lines longer than this are handled
+// in pieces so one over-long line can never stop the pipe being drained.
+const stderrReadChunk = 64 * 1024
+
+// tailBuffer keeps only the last maxStderrTail bytes written to it.
+type tailBuffer struct {
+	b []byte
+}
+
+func (t *tailBuffer) WriteString(s string) {
+	t.b = append(t.b, s...)
+	// Trim lazily so appends stay amortised O(1), but never let it grow past
+	// twice the cap.
+	if len(t.b) > 2*maxStderrTail {
+		t.trim()
+	}
+}
+
+func (t *tailBuffer) trim() {
+	if len(t.b) > maxStderrTail {
+		t.b = append(t.b[:0], t.b[len(t.b)-maxStderrTail:]...)
+	}
+}
+
+func (t *tailBuffer) String() string {
+	t.trim()
+	return string(t.b)
+}
+
+// scanStderr drains reader until EOF, retaining a bounded tail and noting VRAM
+// figures and out-of-memory messages. It never stops early: a line longer
+// than the read buffer is processed in pieces rather than aborting the loop
+// (bufio.Scanner would stop on it, the pipe would fill, and the child would
+// block on its next write).
 func (r *realInstance) scanStderr(reader io.Reader) {
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := scanner.Text()
-
-		r.mu.Lock()
-		r.stderrBuf.WriteString(line)
-		r.stderrBuf.WriteByte('\n')
-		if !r.oomSeen && lineIsOOM(line) {
-			r.oomSeen = true
+	br := bufio.NewReaderSize(reader, stderrReadChunk)
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if len(chunk) > 0 {
+			r.consumeStderr(string(chunk))
 		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return
+		}
+	}
+}
 
-		for _, re := range vramRegexes {
-			matches := re.FindStringSubmatch(line)
-			if len(matches) >= 3 {
-				val, parseErr := strconv.ParseFloat(matches[1], 64)
-				unit := strings.ToUpper(matches[2])
-				if parseErr == nil && val > 0 {
-					var b int64
-					switch unit {
-					case "GIB":
-						b = int64(val * 1024 * 1024 * 1024)
-					case "MIB":
-						b = int64(val * 1024 * 1024)
-					case "B":
-						b = int64(val)
-					}
-					if b > r.vramObs {
-						r.vramObs = b
-					}
+func (r *realInstance) consumeStderr(line string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.stderrBuf.WriteString(line)
+	if !r.oomSeen && lineIsOOM(line) {
+		r.oomSeen = true
+	}
+
+	for _, re := range vramRegexes {
+		matches := re.FindStringSubmatch(line)
+		if len(matches) >= 3 {
+			val, parseErr := strconv.ParseFloat(matches[1], 64)
+			unit := strings.ToUpper(matches[2])
+			if parseErr == nil && val > 0 {
+				var b int64
+				switch unit {
+				case "GIB":
+					b = int64(val * 1024 * 1024 * 1024)
+				case "MIB":
+					b = int64(val * 1024 * 1024)
+				case "B":
+					b = int64(val)
+				}
+				if b > r.vramObs {
+					r.vramObs = b
 				}
 			}
 		}
-		r.mu.Unlock()
 	}
 }
 

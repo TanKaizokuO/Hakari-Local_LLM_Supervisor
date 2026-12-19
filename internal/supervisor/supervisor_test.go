@@ -6,9 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"github.com/TanKaizokuO/hakari/internal/gguf"
-	"github.com/TanKaizokuO/hakari/internal/host"
-	"github.com/TanKaizokuO/hakari/internal/supervisor"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/gguf"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/host"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/supervisor"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -439,6 +439,11 @@ func TestV1ChatCompletions_RequestCancellationPropagatesToInstance(t *testing.T)
 	cancelledCh := make(chan struct{}, 1)
 	fakeHost.SetOnLaunch(func(argv []string) (http.Handler, error) {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				// Health checks and tuning proof requests are not under test.
+				host.DefaultMockHandler(w, r)
+				return
+			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			flusher, _ := w.(http.Flusher)
@@ -1788,7 +1793,7 @@ func TestSupervisor_V1Completions(t *testing.T) {
 
 func TestSupervisor_V1Embeddings(t *testing.T) {
 	tmpDir := t.TempDir()
-	writeTestGGUF(t, tmpDir, "llama-3-8b.q4_k_m.gguf", "llama", "Q4_K_M")
+	writeTestGGUF(t, tmpDir, "llama-3-8b.q4_k_m.gguf", "bert", "Q4_K_M") // embedding architecture
 
 	srv, fakeHost := newTestServer(t, tmpDir)
 	defer srv.Close()

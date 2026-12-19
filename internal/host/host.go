@@ -103,6 +103,8 @@ type Host interface {
 	// Accelerators returns the ordered list of visible compute devices on the host.
 	Accelerators() []Accelerator
 
-	// Launch starts an Instance with the given argv.
+	// Launch starts an Instance with the given argv. If ctx is cancelled the
+	// Instance is killed, so callers must pass a context that lives as long as
+	// the Instance should; a probe tied to a deadline is cleaned up that way.
 	Launch(ctx context.Context, argv []string) (Instance, error)
 }

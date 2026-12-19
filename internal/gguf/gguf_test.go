@@ -7,7 +7,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/TanKaizokuO/hakari/internal/gguf"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/gguf"
 )
 
 func TestReadHeader_Valid(t *testing.T) {
@@ -205,5 +205,32 @@ func TestReadHeader_HeaderOnlyRead(t *testing.T) {
 	bytesRead := int64(len(fullData)) - int64(reader.Len())
 	if bytesRead != int64(hdrLen) {
 		t.Errorf("expected to read exactly %d header bytes, but read %d bytes", hdrLen, bytesRead)
+	}
+}
+
+func TestMetadata_EmbeddingDetection(t *testing.T) {
+	cases := []struct {
+		name  string
+		arch  string
+		extra map[string]any
+		want  bool
+	}{
+		{"bert", "bert", nil, true},
+		{"nomic-bert", "nomic-bert", nil, true},
+		{"pooling key on a decoder arch", "qwen3", map[string]any{"qwen3.pooling_type": uint32(3)}, true},
+		{"chat model", "llama", nil, false},
+		{"chat model with other keys", "qwen2", map[string]any{"qwen2.block_count": uint32(24)}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := gguf.CreateTestGGUF(gguf.FixtureParams{Architecture: tc.arch, ExtraKV: tc.extra})
+			h, err := gguf.ReadHeader(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.Metadata.Embedding != tc.want {
+				t.Fatalf("Embedding = %v, want %v", h.Metadata.Embedding, tc.want)
+			}
+		})
 	}
 }

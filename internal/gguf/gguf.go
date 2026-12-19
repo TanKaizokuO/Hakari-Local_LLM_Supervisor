@@ -104,6 +104,18 @@ type Metadata struct {
 	ContextLength uint64 `json:"context_length"`
 	BlockCount    uint64 `json:"block_count"`
 	Quantization  string `json:"quantization"`
+	// Embedding reports whether the file is an embedding model: its
+	// architecture is an encoder-only embedding architecture, or it declares
+	// a "<arch>.pooling_type" key.
+	Embedding bool `json:"embedding"`
+}
+
+// embeddingArchitectures are GGUF architectures that only produce embeddings.
+var embeddingArchitectures = map[string]bool{
+	"bert": true, "nomic-bert": true, "nomic-bert-moe": true,
+	"jina-bert-v2": true, "jina-bert-v3": true, "modern-bert": true,
+	"neo-bert": true, "eurobert": true, "gemma-embedding": true,
+	"t5encoder": true,
 }
 
 // Header contains full GGUF header information including metadata and raw KV pairs.
@@ -323,6 +335,12 @@ func extractMetadata(kv map[string]any) Metadata {
 		meta.Architecture = v
 	} else {
 		meta.Architecture = "unknown"
+	}
+
+	if embeddingArchitectures[strings.ToLower(meta.Architecture)] {
+		meta.Embedding = true
+	} else if _, ok := kv[meta.Architecture+".pooling_type"]; ok {
+		meta.Embedding = true
 	}
 
 	// 2. Context Length

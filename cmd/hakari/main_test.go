@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/hakari/internal/gguf"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/gguf"
 )
 
 func createTestModelFile(t *testing.T, dir, filename string) string {
@@ -280,4 +280,42 @@ func TestInspectSubcommand_MissingArgs(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected usage error for inspect with no arguments, got nil")
 	}
+}
+
+func TestRunCLI_LlamaServerFlagAndEnv(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	tmpDir := t.TempDir()
+	createTestModelFile(t, tmpDir, "test.gguf")
+	missing := filepath.Join(tmpDir, "no-such-llama-server")
+
+	// An explicitly named binary that does not exist is a startup error.
+	err := runCLI(context.Background(), []string{"hakari", "-addr", "127.0.0.1:0", "-llama-server", missing, tmpDir}, os.Stdout)
+	if err == nil || !strings.Contains(err.Error(), "llama-server not found") || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("flag: want a clear not-found error, got %v", err)
+	}
+
+	// The environment variable is the default for the flag...
+	t.Setenv(llamaServerEnv, missing)
+	err = runCLI(context.Background(), []string{"hakari", "-addr", "127.0.0.1:0", tmpDir}, os.Stdout)
+	if err == nil || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("env: want a clear not-found error, got %v", err)
+	}
+
+	// ...and the flag wins over it: an existing binary starts fine.
+	good := filepath.Join(tmpDir, "llama-server")
+	if err := os.WriteFile(good, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runCLI(ctx, []string{"hakari", "-addr", "127.0.0.1:0", "-llama-server", good, tmpDir}, os.Stdout)
+	}()
+	select {
+	case err := <-errCh:
+		t.Fatalf("flag should override env, but runCLI returned early: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	cancel()
+	<-errCh
 }

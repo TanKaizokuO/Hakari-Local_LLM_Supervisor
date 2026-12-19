@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/hakari/internal/host"
-	"github.com/TanKaizokuO/hakari/internal/supervisor"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/host"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/supervisor"
 )
 
 func listedModelIDs(t *testing.T, sup *supervisor.Supervisor) []string {
@@ -177,8 +177,8 @@ func TestRescan_DeletedModelEvictsInstance(t *testing.T) {
 	if rrPs.Code != http.StatusOK {
 		t.Fatalf("GET /api/ps status = %d", rrPs.Code)
 	}
-	if string(rrPs.Body.Bytes()) != `{"models":[]}`+"\n" {
-		t.Errorf("GET /api/ps = %q, want %q", string(rrPs.Body.Bytes()), `{"models":[]}`+"\n")
+	if rrPs.Body.String() != `{"models":[]}`+"\n" {
+		t.Errorf("GET /api/ps = %q, want %q", rrPs.Body.String(), `{"models":[]}`+"\n")
 	}
 }
 

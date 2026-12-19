@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/hakari/internal/host"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/host"
 )
 
 func TestRealHost_Integration_RealHardwareAndLlamaServer(t *testing.T) {

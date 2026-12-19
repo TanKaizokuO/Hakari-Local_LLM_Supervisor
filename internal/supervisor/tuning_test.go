@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/hakari/internal/host"
-	"github.com/TanKaizokuO/hakari/internal/supervisor"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/host"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/supervisor"
 )
 
 func TestRegistry_Tuning_Convergence(t *testing.T) {
@@ -137,17 +137,14 @@ func TestRegistry_Tuning_ContextLadder(t *testing.T) {
 		t.Fatalf("Expected OK, got %d", rr.Code)
 	}
 
-	launches := h.Launches()
-	lastLaunch := launches[len(launches)-1]
-
 	// We expect the final successful launch to have been cached
 	sup.Evict(context.Background(), "test-ladder-model:q4_k_m")
 	req2 := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(body))
 	rr2 := httptest.NewRecorder()
 	sup.Handler().ServeHTTP(rr2, req2)
 
-	launches = h.Launches()
-	lastLaunch = launches[len(launches)-1]
+	launches := h.Launches()
+	lastLaunch := launches[len(launches)-1]
 
 	hasCtx2048 := false
 	hasNGL10 := false

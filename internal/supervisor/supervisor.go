@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"os"
@@ -24,9 +25,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
-	"github.com/TanKaizokuO/hakari/internal/host"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/host"
 )
 
 const (
@@ -80,6 +82,7 @@ type residentInstance struct {
 	activeCount int
 	maxSlots    int
 	draining    bool
+	exitNoted   bool // an unrequested exit was already logged
 	stopped     bool
 	idleTimer   *time.Timer
 	timerActive bool
@@ -276,7 +279,9 @@ func (ri *residentInstance) drainAndStop(ctx context.Context, s *Supervisor, rea
 	s.mu.Unlock()
 
 	slog.Info("draining and stopping instance", "model_id", ri.modelID, "reason", reason)
-	return stopInstance(ctx, ri.inst, 10*time.Second)
+	err := stopInstance(ctx, ri.inst, 10*time.Second)
+	slog.Info("instance stopped", "model_id", ri.modelID, "reason", reason)
+	return err
 }
 
 // logDrainFailure reports a drain error from a call site that has no caller to
@@ -472,6 +477,8 @@ type Supervisor struct {
 	modelsList           []Model
 	instances            map[string]*residentInstance
 	loading              map[string]*pendingInstance
+	crashed              map[string]bool // models whose Instance died on its own and has not been relaunched
+	instCtx              sync.Map        // host.Instance -> context size (-c) it was launched with
 	tuned                map[string]TuningEntry
 	tuningMu             sync.Mutex
 	tuningActiveModel    string
@@ -493,7 +500,13 @@ type Supervisor struct {
 	rescanCtx            context.Context
 	rescanCancel         context.CancelFunc
 	rescanWG             sync.WaitGroup
-	closed               bool
+	// lifeCtx is the context every long-lived Instance is launched with. The
+	// Host kills an Instance whose launch context is cancelled, so it must
+	// never be a request's context or a tuning budget: an Instance outlives
+	// both. It is cancelled only by Close, after instances are stopped.
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+	closed     bool
 }
 
 // New builds a Supervisor by scanning the configured directories for Models.
@@ -533,6 +546,7 @@ func NewWithOpts(h host.Host, dirs []string, opts ...Option) (*Supervisor, error
 		modelsList:       models,
 		instances:        make(map[string]*residentInstance),
 		loading:          make(map[string]*pendingInstance),
+		crashed:          make(map[string]bool),
 		tuned:            make(map[string]TuningEntry),
 		cachePath:        defaultCachePath,
 		tuningBudget:     defaultBudget,
@@ -543,6 +557,7 @@ func NewWithOpts(h host.Host, dirs []string, opts ...Option) (*Supervisor, error
 		rescanInterval:   30 * time.Second,
 	}
 	s.rescanCtx, s.rescanCancel = context.WithCancel(context.Background())
+	s.lifeCtx, s.lifeCancel = context.WithCancel(context.Background())
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -734,6 +749,29 @@ func (s *Supervisor) resolveArgv(m Model) []string {
 		return mc.Argv
 	}
 	return nil
+}
+
+// argvEnablesEmbeddings reports whether argv already asks llama-server for
+// embeddings (--embedding, --embeddings or any --pooling setting).
+func argvEnablesEmbeddings(argv []string) bool {
+	for _, a := range argv {
+		if a == "--embedding" || a == "--embeddings" || a == "--pooling" || strings.HasPrefix(a, "--pooling=") {
+			return true
+		}
+	}
+	return false
+}
+
+// embeddingsEnabled reports whether m's Instance serves embeddings: it is an
+// embedding model, or the operator's argv turns them on.
+func (s *Supervisor) embeddingsEnabled(m Model) bool {
+	return m.Embedding || argvEnablesEmbeddings(s.resolveArgv(m))
+}
+
+func embeddingsDisabledMessage(m Model) string {
+	return fmt.Sprintf("model %q is not an embedding model, so embeddings are not enabled for it; "+
+		"use an embedding model (for example a nomic-embed-text or all-MiniLM-L6-v2 GGUF), "+
+		"or enable them for this model with \"argv\": [\"--embeddings\"] in the config file", m.ID)
 }
 
 // resolvePin returns the Tunable Flags m is pinned to, if the operator
@@ -935,6 +973,9 @@ func (s *Supervisor) Close() error {
 		errs = append(errs, errors.New("timed out waiting for rescan goroutine to exit"))
 	}
 
+	if len(instancesToStop) > 0 {
+		slog.Info("stopping instances", "reason", "shutdown", "count", len(instancesToStop))
+	}
 	for _, inst := range instancesToStop {
 		if err := stopInstance(context.Background(), inst, 10*time.Second); err != nil {
 			errs = append(errs, fmt.Errorf("stopping instance: %w", err))
@@ -953,6 +994,8 @@ func (s *Supervisor) Close() error {
 			errs = append(errs, errors.New("timed out waiting for in-flight load to stop"))
 		}
 	}
+
+	s.lifeCancel()
 
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -1078,10 +1121,14 @@ type openAIErrorResponse struct {
 func writeOpenAIError(w http.ResponseWriter, status int, message, param, code string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
+	errType := "invalid_request_error"
+	if status >= 500 {
+		errType = "server_error"
+	}
 	_ = json.NewEncoder(w).Encode(openAIErrorResponse{
 		Error: openAIErrorDetail{
 			Message: message,
-			Type:    "invalid_request_error",
+			Type:    errType,
 			Param:   param,
 			Code:    code,
 		},
@@ -1176,6 +1223,10 @@ func (s *Supervisor) handleV1OpenAIProxy(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
+	if r.URL.Path == "/v1/embeddings" && !s.embeddingsEnabled(model) {
+		writeOpenAIError(w, http.StatusBadRequest, embeddingsDisabledMessage(model), "model", "embeddings_not_enabled")
+		return
+	}
 
 	inst, release, err := s.getOrLaunchInstance(r.Context(), model)
 	if err != nil {
@@ -1191,23 +1242,123 @@ func (s *Supervisor) handleV1OpenAIProxy(w http.ResponseWriter, r *http.Request)
 		writeOpenAIError(w, status, err.Error(), "", code)
 		return
 	}
-	defer release()
+	lease := &instanceLease{inst: inst, rel: release}
+	defer lease.Release()
 
-	proxy := &httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL.Scheme = inst.URL().Scheme
-			req.URL.Host = inst.URL().Host
-		},
-		FlushInterval: -1,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if errors.Is(err, context.Canceled) {
-				return
-			}
-			writeOpenAIError(w, http.StatusServiceUnavailable, fmt.Sprintf("proxy error: %v", err), "", "service_unavailable")
-		},
+	// The upstream request is replayable (the body is buffered), so a request
+	// that hits an Instance that died a moment ago is retried once on a fresh
+	// Instance, but only while nothing has reached the client.
+	for attempt := 0; ; attempt++ {
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		tw := &trackingWriter{ResponseWriter: w}
+		var proxyErr error
+		target := lease.inst.URL()
+		proxy := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(target)
+				pr.Out.Host = pr.In.Host
+			},
+			FlushInterval: -1,
+			ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
+				proxyErr = err
+			},
+		}
+		proxy.ServeHTTP(tw, r)
+		if proxyErr == nil || errors.Is(proxyErr, context.Canceled) {
+			return
+		}
+		if attempt == 0 && !tw.started && s.reacquireAfterDeath(r.Context(), model, lease, proxyErr) {
+			continue
+		}
+		writeOpenAIError(w, http.StatusServiceUnavailable, fmt.Sprintf("proxy error: %v", proxyErr), "", "service_unavailable")
+		return
 	}
-	proxy.ServeHTTP(w, r)
 }
+
+// instanceLease is a held reference to a resident Instance. It can be swapped
+// for a fresh Instance when the first one died before answering.
+type instanceLease struct {
+	inst host.Instance
+	rel  func()
+}
+
+// Release gives the Instance back; it is safe to call more than once.
+func (l *instanceLease) Release() {
+	if rel := l.rel; rel != nil {
+		l.rel = nil
+		rel()
+	}
+}
+
+// instanceDeathGrace is how long a failed request waits for the Instance it
+// used to be reported dead before concluding the failure was something else.
+const instanceDeathGrace = 2 * time.Second
+
+// isTransientConnErr reports whether err means the connection to the
+// Instance was refused or dropped before any response arrived.
+func isTransientConnErr(err error) bool {
+	var opErr *net.OpError // dial/read/write failures, including a closed pooled connection
+	return errors.As(err, &opErr) ||
+		// net/http's unexported errServerClosedIdle: the pooled connection was
+		// closed by the peer before the request was written.
+		strings.Contains(err.Error(), "server closed idle connection") ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// reacquireAfterDeath swaps the lease for a live Instance (relaunching it if
+// needed) when err is a dropped connection and the Instance behind it has
+// died. It never concludes the request is replayable by itself: callers must
+// only use it while nothing has been sent to the client. It reports whether
+// the lease now holds a fresh Instance.
+func (s *Supervisor) reacquireAfterDeath(ctx context.Context, m Model, l *instanceLease, err error) bool {
+	if ctx.Err() != nil || !isTransientConnErr(err) {
+		return false
+	}
+	select {
+	case <-l.inst.Done():
+	case <-time.After(instanceDeathGrace):
+		return false // the Instance is alive: this was not a death, do not replay
+	case <-ctx.Done():
+		return false
+	}
+	l.Release()
+	inst, rel, e := s.getOrLaunchInstance(ctx, m)
+	if e != nil {
+		return false
+	}
+	l.inst, l.rel = inst, rel
+	return true
+}
+
+// trackingWriter records whether any part of the response reached the client.
+type trackingWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (t *trackingWriter) WriteHeader(code int) {
+	t.started = true
+	t.ResponseWriter.WriteHeader(code)
+}
+
+func (t *trackingWriter) Write(b []byte) (int, error) {
+	t.started = true
+	return t.ResponseWriter.Write(b)
+}
+
+func (t *trackingWriter) Flush() {
+	t.started = true // a flush commits the headers
+	if f, ok := t.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (t *trackingWriter) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 
 func (s *Supervisor) resolveTTLLocked(modelID string) time.Duration {
 	if ttl, ok := s.modelTTLs[modelID]; ok {
@@ -1285,6 +1436,9 @@ func (s *Supervisor) getOrLaunchInstance(ctx context.Context, m Model) (host.Ins
 		if resInst, ok := s.instances[m.ID]; ok && resInst != nil {
 			select {
 			case <-resInst.inst.Done():
+				if noteUnrequestedExit(m.ID, resInst) {
+					s.crashed[m.ID] = true
+				}
 				resInst.stopTimerAndMarkStopped()
 				delete(s.instances, m.ID)
 			default:
@@ -1377,6 +1531,14 @@ func (s *Supervisor) getOrLaunchInstance(ctx context.Context, m Model) (host.Ins
 			}
 		}()
 
+		s.mu.Lock()
+		relaunch := s.crashed[m.ID]
+		delete(s.crashed, m.ID)
+		s.mu.Unlock()
+		if relaunch {
+			slog.Info("relaunching instance after crash", "model_id", m.ID)
+		}
+
 		newInst, err := s.launchInstance(loadCtx, m)
 
 		s.mu.Lock()
@@ -1407,6 +1569,7 @@ func (s *Supervisor) getOrLaunchInstance(ctx context.Context, m Model) (host.Ins
 					}
 				} else {
 					s.instances[m.ID] = resInst
+					go s.watchForCrash(m.ID, resInst)
 				}
 			}
 		}
@@ -1423,6 +1586,34 @@ func (s *Supervisor) getOrLaunchInstance(ctx context.Context, m Model) (host.Ins
 		return resInst.inst, func() { resInst.release(s) }, nil
 	}
 }
+
+// noteUnrequestedExit logs, once, an Instance that exited on its own rather
+// than because the Supervisor stopped it, and reports whether this call was
+// the one that noticed. Callers record it in s.crashed under s.mu.
+func noteUnrequestedExit(modelID string, ri *residentInstance) bool {
+	ri.mu.Lock()
+	if ri.stopped || ri.exitNoted {
+		ri.mu.Unlock()
+		return false
+	}
+	ri.exitNoted = true
+	ri.mu.Unlock()
+	err := ri.inst.Err()
+	slog.Warn("instance crashed", "model_id", modelID, "oom", host.IsOOM(err), "err", err)
+	return true
+}
+
+// watchForCrash notices an Instance that dies while idle, so the crash is
+// logged when it happens and the next launch can say it is a relaunch.
+func (s *Supervisor) watchForCrash(modelID string, ri *residentInstance) {
+	<-ri.inst.Done()
+	if noteUnrequestedExit(modelID, ri) {
+		s.mu.Lock()
+		s.crashed[modelID] = true
+		s.mu.Unlock()
+	}
+}
+
 func (s *Supervisor) evictLRULocked() {
 	var lruID string
 	var lruInst *residentInstance
@@ -1438,6 +1629,7 @@ func (s *Supervisor) evictLRULocked() {
 	}
 
 	if lruInst != nil {
+		slog.Info("evicting least recently used instance", "model_id", lruID, "max_instances", s.maxInstances)
 		delete(s.instances, lruID)
 		lruInst.mu.Lock()
 		lruInst.draining = true
@@ -1462,12 +1654,22 @@ func (s *Supervisor) evictAllResidentInstances() {
 	}
 	s.mu.Unlock()
 
+	if len(toStop) > 0 {
+		slog.Info("stopping resident instances", "reason", "tuning", "count", len(toStop))
+	}
 	for _, inst := range toStop {
 		_ = stopInstance(context.Background(), inst, 5*time.Second)
 	}
 }
 
-func (s *Supervisor) launchConfig(loadCtx context.Context, m Model, cfg tunableFlags) (host.Instance, error) {
+// launchConfig starts an Instance and waits for it to become ready.
+//
+// lifeCtx governs the Instance's lifetime (the Host kills the process when it
+// is cancelled); waitCtx bounds only the wait for readiness. They are separate
+// so that a request's context or a tuning budget can abort a launch without
+// being what keeps a successful Instance alive. Whenever readiness fails or
+// waitCtx ends, the Instance is stopped here, so an expired probe never leaks.
+func (s *Supervisor) launchConfig(lifeCtx, waitCtx context.Context, m Model, cfg tunableFlags) (host.Instance, error) {
 	argv := []string{
 		"llama-server",
 		flagModelShort, m.Path,
@@ -1475,22 +1677,105 @@ func (s *Supervisor) launchConfig(loadCtx context.Context, m Model, cfg tunableF
 		flagNGPULayersShort, strconv.FormatUint(cfg.Offload, 10),
 		flagParallelShort, strconv.Itoa(s.resolveSlots(m)),
 	}
-	argv = append(argv, s.resolveArgv(m)...)
+	extra := s.resolveArgv(m)
+	if m.Embedding && !argvEnablesEmbeddings(extra) {
+		argv = append(argv, "--embeddings")
+	}
+	argv = append(argv, extra...)
 
-	newInst, err := s.host.Launch(loadCtx, argv)
+	launchedAt := time.Now()
+	slog.Info("launching instance", "model_id", m.ID, "ctx", cfg.CtxLen, "offload", cfg.Offload, "slots", s.resolveSlots(m))
+	newInst, err := s.host.Launch(lifeCtx, argv)
 	if err != nil {
+		slog.Warn("instance launch failed", "model_id", m.ID, "err", err)
 		return nil, fmt.Errorf("failed to launch instance: %w", err)
 	}
 
-	readyCtx, cancel := context.WithTimeout(loadCtx, 30*time.Second)
+	readyCtx, cancel := context.WithTimeout(waitCtx, 30*time.Second)
 	defer cancel()
 
 	if err := newInst.WaitReady(readyCtx); err != nil {
 		_ = stopInstance(context.Background(), newInst, 5*time.Second)
+		slog.Warn("instance failed to become ready", "model_id", m.ID, "ctx", cfg.CtxLen, "offload", cfg.Offload,
+			"oom", host.IsOOM(err), "err", err)
 		return nil, fmt.Errorf("instance failed readiness: %w", err)
 	}
 
+	s.instCtx.Store(newInst, cfg.CtxLen)
+	go func() {
+		<-newInst.Done()
+		s.instCtx.Delete(newInst)
+	}()
+	slog.Info("instance ready", "model_id", m.ID, "ctx", cfg.CtxLen, "offload", cfg.Offload,
+		"startup", time.Since(launchedAt).Round(time.Millisecond))
 	return newInst, nil
+}
+
+// proofTimeout caps the single request an accepted configuration must answer.
+const proofTimeout = 60 * time.Second
+
+// proveInstance sends one minimal real request (a one-token completion, or a
+// one-input embedding for embedding models) to inst. A configuration that
+// passes /health can still crash on its first real request, because llama.cpp
+// allocates compute buffers lazily. A transport failure followed by the
+// process exiting is returned as the process's own error, so an out-of-memory
+// crash is classified like one at launch. Any HTTP response, whatever its
+// status, proves the process survived and counts as success.
+func (s *Supervisor) proveInstance(ctx context.Context, m Model, inst host.Instance) error {
+	path, body := "/v1/completions", `{"prompt":"Hi","max_tokens":1,"temperature":0}`
+	if s.embeddingsEnabled(m) {
+		path, body = "/v1/embeddings", `{"input":"Hi"}`
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, proofTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, inst.URL().String()+path, strings.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+	if err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 500 {
+			slog.Warn("tuning proof request returned a server error", "model", m.ID, "status", resp.StatusCode)
+		}
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	select {
+	case <-inst.Done():
+	case <-time.After(3 * time.Second):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if perr := inst.Err(); perr != nil {
+		return fmt.Errorf("instance failed its first request: %w", perr)
+	}
+	return fmt.Errorf("instance failed its first request: %w", err)
+}
+
+// launchProven is launchConfig followed by proveInstance. When the proof
+// fails the Instance is stopped and the error returned.
+func (s *Supervisor) launchProven(lifeCtx, waitCtx context.Context, m Model, cfg tunableFlags) (host.Instance, error) {
+	inst, err := s.launchConfig(lifeCtx, waitCtx, m, cfg)
+	if err == nil {
+		if err = s.proveInstance(waitCtx, m, inst); err != nil {
+			_ = stopInstance(context.Background(), inst, 5*time.Second)
+			inst = nil
+		}
+	}
+	outcome := "ok"
+	if err != nil {
+		outcome = "failed"
+		if host.IsOOM(err) {
+			outcome = "out of memory"
+		}
+	}
+	slog.Info("tuning step", "model_id", m.ID, "ctx", cfg.CtxLen, "offload", cfg.Offload, "outcome", outcome)
+	return inst, err
 }
 
 func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, error) {
@@ -1516,6 +1801,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 		s.mu.Unlock()
 	}()
 
+	slog.Info("tuning started", "model_id", m.ID, "budget", budget)
 	s.evictAllResidentInstances()
 
 	ctxLen := m.ContextLength
@@ -1559,7 +1845,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			defer launchCancel()
 		}
 
-		finalInst, err := s.launchConfig(launchCtx, m, fallbackCfg)
+		finalInst, err := s.launchConfig(s.lifeCtx, launchCtx, m, fallbackCfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to launch conservative fallback configuration after budget exhaustion: %w", err)
 		}
@@ -1577,6 +1863,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 		}
 		s.mu.Lock()
 		s.tuned[m.ID] = entry
+		slog.Info("tuning result", "model_id", m.ID, "ctx", entry.ResultingCtx, "offload", entry.Offload, "elapsed", time.Since(now).Round(time.Millisecond))
 		s.saveTuningCacheLocked()
 		s.mu.Unlock()
 
@@ -1600,7 +1887,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 		s.tuningProbeCount++
 		s.mu.Unlock()
 
-		inst, err := s.launchConfig(budgetCtx, m, cfg)
+		inst, err := s.launchProven(s.lifeCtx, budgetCtx, m, cfg)
 		if err == nil {
 			entry := TuningEntry{
 				ModelID:      m.ID,
@@ -1615,6 +1902,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			}
 			s.mu.Lock()
 			s.tuned[m.ID] = entry
+			slog.Info("tuning result", "model_id", m.ID, "ctx", entry.ResultingCtx, "offload", entry.Offload, "elapsed", time.Since(now).Round(time.Millisecond))
 			s.saveTuningCacheLocked()
 			s.mu.Unlock()
 			return inst, nil
@@ -1653,7 +1941,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			s.tuningProbeCount++
 			s.mu.Unlock()
 
-			probeInst, err := s.launchConfig(budgetCtx, m, cfg)
+			probeInst, err := s.launchProven(budgetCtx, budgetCtx, m, cfg)
 
 			if err == nil {
 				bestCfg = cfg
@@ -1682,13 +1970,18 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			s.tuningProbeCount++
 			s.mu.Unlock()
 
-			finalInst, err := s.launchConfig(budgetCtx, m, bestCfg)
+			finalInst, err := s.launchProven(s.lifeCtx, budgetCtx, m, bestCfg)
 			if err != nil {
 				if budgetCtx.Err() != nil {
 					if loadCtx.Err() != nil {
 						return nil, loadCtx.Err()
 					}
 					return fallback(budgetCtx.Err().Error())
+				}
+				if host.IsOOM(err) {
+					// It passed as a probe but ran out of memory now: step down.
+					lastErr = err
+					continue
 				}
 				return nil, fmt.Errorf("failed to launch best tuned configuration: %w", err)
 			}
@@ -1705,6 +1998,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			}
 			s.mu.Lock()
 			s.tuned[m.ID] = entry
+			slog.Info("tuning result", "model_id", m.ID, "ctx", entry.ResultingCtx, "offload", entry.Offload, "elapsed", time.Since(now).Round(time.Millisecond))
 			s.saveTuningCacheLocked()
 			s.mu.Unlock()
 			return finalInst, nil
@@ -1716,7 +2010,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 
 func (s *Supervisor) launchInstance(loadCtx context.Context, m Model) (host.Instance, error) {
 	if cfg, ok := s.resolvePin(m); ok {
-		return s.launchConfig(loadCtx, m, cfg)
+		return s.launchConfig(s.lifeCtx, loadCtx, m, cfg)
 	}
 
 	s.mu.RLock()
@@ -1736,7 +2030,7 @@ func (s *Supervisor) launchInstance(loadCtx context.Context, m Model) (host.Inst
 			entry.RequestedCtx == reqCtx &&
 			entry.KVCacheType == "f16" {
 			cfg := tunableFlags{CtxLen: entry.ResultingCtx, Offload: entry.Offload}
-			return s.launchConfig(loadCtx, m, cfg)
+			return s.launchConfig(s.lifeCtx, loadCtx, m, cfg)
 		}
 		s.mu.Lock()
 		delete(s.tuned, m.ID)

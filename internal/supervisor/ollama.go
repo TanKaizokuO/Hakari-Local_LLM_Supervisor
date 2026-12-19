@@ -147,6 +147,11 @@ func (s *Supervisor) handleAPIPs(w http.ResponseWriter, r *http.Request) {
 	models := make([]ollamaPSModel, 0, len(s.instances))
 
 	for id, ri := range s.instances {
+		select {
+		case <-ri.inst.Done():
+			continue // crashed or stopped: not loaded any more
+		default:
+		}
 		m, ok := s.models[id]
 		if !ok {
 			m = Model{
@@ -163,8 +168,11 @@ func (s *Supervisor) handleAPIPs(w http.ResponseWriter, r *http.Request) {
 			vram = alloc.VRAM
 		}
 
+		// The context size the running process was actually launched with.
 		ctxLen := m.ContextLength
-		if te, ok := s.tuned[id]; ok && te.ResultingCtx > 0 {
+		if v, ok := s.instCtx.Load(ri.inst); ok {
+			ctxLen = v.(uint64)
+		} else if te, ok := s.tuned[id]; ok && te.ResultingCtx > 0 {
 			ctxLen = te.ResultingCtx
 		}
 
@@ -228,6 +236,11 @@ func (s *Supervisor) handleAPIEmbed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.embeddingsEnabled(model) {
+		writeOllamaError(w, http.StatusBadRequest, embeddingsDisabledMessage(model))
+		return
+	}
+
 	ttl, keepAliveSet := parseKeepAlive(req.KeepAlive)
 	if keepAliveSet && ttl != 0 {
 		_ = s.SetModelTTL(model.ID, ttl)
@@ -246,20 +259,19 @@ func (s *Supervisor) handleAPIEmbed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lease := &instanceLease{inst: inst, rel: release}
+	defer lease.Release()
 	if keepAliveSet && ttl == 0 {
-		s.mu.Lock()
-		resInst := s.instances[model.ID]
-		s.mu.Unlock()
-		if resInst != nil {
-			defer func() {
-				release()
+		// Looked up at exit: the Instance may have been replaced by a retry.
+		defer func() {
+			s.mu.Lock()
+			resInst := s.instances[model.ID]
+			s.mu.Unlock()
+			if resInst != nil {
+				lease.Release()
 				go resInst.drainAndStop(context.Background(), s, "keep_alive=0")
-			}()
-		} else {
-			defer release()
-		}
-	} else {
-		defer release()
+			}
+		}()
 	}
 
 	input := req.Input
@@ -276,15 +288,7 @@ func (s *Supervisor) handleAPIEmbed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	childURL := inst.URL().String() + "/v1/embeddings"
-	childReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, childURL, bytes.NewReader(openAIReqBody))
-	if err != nil {
-		writeOllamaError(w, http.StatusInternalServerError, "failed to create child request")
-		return
-	}
-	childReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(childReq)
+	resp, err := s.doChildRequest(r.Context(), model, lease, "/v1/embeddings", openAIReqBody)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
@@ -455,6 +459,10 @@ func (s *Supervisor) handleAPIChat(w http.ResponseWriter, r *http.Request) {
 		stream = *req.Stream
 	}
 
+	if len(req.Messages) == 0 {
+		s.serveLoadOrUnload(w, r, req.Model, req.KeepAlive, true)
+		return
+	}
 	s.serveOllamaCompletion(w, r, req.Model, req.Messages, req.Options, req.KeepAlive, stream, true)
 }
 
@@ -471,6 +479,11 @@ func (s *Supervisor) handleAPIGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Prompt == "" && req.System == "" && req.Template == "" && len(req.Context) == 0 {
+		s.serveLoadOrUnload(w, r, req.Model, req.KeepAlive, false)
+		return
+	}
+
 	messages := make([]ollamaMessage, 0, 2)
 	if req.System != "" {
 		messages = append(messages, ollamaMessage{Role: "system", Content: req.System})
@@ -483,6 +496,68 @@ func (s *Supervisor) handleAPIGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.serveOllamaCompletion(w, r, req.Model, messages, req.Options, req.KeepAlive, stream, false)
+}
+
+// serveLoadOrUnload answers the Ollama idioms that carry no prompt: with
+// keep_alive 0 the model is unloaded without generating anything
+// (done_reason "unload"); otherwise it is loaded and kept resident
+// (done_reason "load"). Nothing is generated either way.
+func (s *Supervisor) serveLoadOrUnload(w http.ResponseWriter, r *http.Request, modelRef string, rawKeepAlive json.RawMessage, isChat bool) {
+	model, err := s.resolveModel(modelRef)
+	if err != nil {
+		var notFound *ModelNotFoundError
+		var ambiguous *AmbiguousModelError
+		switch {
+		case errors.As(err, &notFound):
+			writeOllamaError(w, http.StatusNotFound, fmt.Sprintf("model '%s' not found", notFound.Ref))
+		case errors.As(err, &ambiguous):
+			writeOllamaError(w, http.StatusBadRequest, fmt.Sprintf("model '%s' is ambiguous; available tags: %s", ambiguous.Name, strings.Join(ambiguous.Tags, ", ")))
+		default:
+			writeOllamaError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+
+	ttl, keepAliveSet := parseKeepAlive(rawKeepAlive)
+	reason := "load"
+	start := time.Now()
+	if keepAliveSet && ttl == 0 {
+		reason = "unload"
+		if err := s.evictByID(r.Context(), model.ID, "keep_alive=0"); err != nil {
+			writeOllamaError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		if keepAliveSet {
+			_ = s.SetModelTTL(model.ID, ttl)
+		}
+		_, release, err := s.getOrLaunchInstance(r.Context(), model)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			status := http.StatusInternalServerError
+			if err.Error() == "supervisor is closed" {
+				status = http.StatusServiceUnavailable
+			}
+			writeOllamaError(w, status, err.Error())
+			return
+		}
+		release()
+	}
+
+	created := time.Now().UTC().Format(time.RFC3339Nano)
+	if isChat {
+		writeJSON(w, http.StatusOK, ollamaChatFinalChunk{
+			Model: model.ID, CreatedAt: created, Message: ollamaMessage{Role: "assistant"},
+			Done: true, DoneReason: reason, TotalDuration: int64(time.Since(start)),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, ollamaGenerateFinalChunk{
+		Model: model.ID, CreatedAt: created, Done: true, DoneReason: reason,
+		TotalDuration: int64(time.Since(start)),
+	})
 }
 
 func (s *Supervisor) serveOllamaCompletion(
@@ -528,18 +603,20 @@ func (s *Supervisor) serveOllamaCompletion(
 		writeOllamaError(w, status, err.Error())
 		return
 	}
-	defer release()
+	lease := &instanceLease{inst: inst, rel: release}
+	defer lease.Release()
 	loadDuration := time.Since(loadStart)
 
 	if ttl, ok := parseKeepAlive(rawKeepAlive); ok && ttl == 0 {
-		s.mu.Lock()
-		resInst := s.instances[model.ID]
-		s.mu.Unlock()
-		if resInst != nil {
-			defer func() {
+		// Looked up at exit: the Instance may have been replaced by a retry.
+		defer func() {
+			s.mu.Lock()
+			resInst := s.instances[model.ID]
+			s.mu.Unlock()
+			if resInst != nil {
 				go resInst.drainAndStop(context.Background(), s, "keep_alive=0")
-			}()
-		}
+			}
+		}()
 	}
 	openAIMessages := make([]map[string]string, len(messages))
 	for i, m := range messages {
@@ -577,16 +654,8 @@ func (s *Supervisor) serveOllamaCompletion(
 		return
 	}
 
-	childURL := inst.URL().String() + "/v1/chat/completions"
-	childReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, childURL, bytes.NewReader(reqBytes))
-	if err != nil {
-		writeOllamaError(w, http.StatusInternalServerError, "failed to create child request")
-		return
-	}
-	childReq.Header.Set("Content-Type", "application/json")
-
 	startTime := time.Now()
-	resp, err := http.DefaultClient.Do(childReq)
+	resp, err := s.doChildRequest(r.Context(), model, lease, "/v1/chat/completions", reqBytes)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
@@ -772,5 +841,26 @@ func (s *Supervisor) serveOllamaCompletion(
 				EvalDuration:       evalDuration.Nanoseconds(),
 			})
 		}
+	}
+}
+
+// doChildRequest POSTs body to path on the leased Instance. If the Instance
+// died just before answering, so no response (and nothing to the client) has
+// been produced, it retries once on a fresh Instance and updates the lease.
+func (s *Supervisor) doChildRequest(ctx context.Context, m Model, lease *instanceLease, path string, body []byte) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, lease.inst.URL().String()+path, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			return resp, nil
+		}
+		if attempt == 0 && s.reacquireAfterDeath(ctx, m, lease, err) {
+			continue
+		}
+		return nil, err
 	}
 }

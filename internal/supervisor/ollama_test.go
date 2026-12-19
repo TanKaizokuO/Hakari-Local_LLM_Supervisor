@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/hakari/internal/host"
-	"github.com/TanKaizokuO/hakari/internal/supervisor"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/host"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/supervisor"
 )
 
 func TestOllamaChat_StreamingAndTerminalStats(t *testing.T) {
@@ -659,7 +659,7 @@ func TestOllama_APIPs(t *testing.T) {
 }
 func TestOllama_APIEmbed(t *testing.T) {
 	tmpDir := t.TempDir()
-	writeTestGGUF(t, tmpDir, "llama-3-8b.q4_k_m.gguf", "llama", "Q4_K_M")
+	writeTestGGUF(t, tmpDir, "llama-3-8b.q4_k_m.gguf", "bert", "Q4_K_M") // embedding architecture
 
 	srv, fakeHost := newTestServer(t, tmpDir)
 	defer srv.Close()

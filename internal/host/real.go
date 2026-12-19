@@ -27,6 +27,57 @@ type RealHost struct {
 	acceleratorDetector func() ([]Accelerator, error)
 	systemMemoryReader  func() (int64, error)
 	llamaBuildIDReader  func() (string, error)
+	llamaServerPath     string
+
+	buildMu    sync.Mutex
+	buildCache map[buildKey]string
+}
+
+// buildKey identifies one version of a llama-server binary on disk.
+type buildKey struct {
+	path    string
+	size    int64
+	modTime time.Time
+}
+
+// DefaultLlamaServer is the llama-server command looked up on PATH when no
+// explicit location is configured.
+const DefaultLlamaServer = "llama-server"
+
+// ErrLlamaServerNotFound is returned when no llama-server binary can be found.
+var ErrLlamaServerNotFound = errors.New("llama-server not found")
+
+// WithLlamaServerPath sets the llama-server binary to run: an absolute or
+// relative path, or a command name looked up on PATH. Empty means the default,
+// "llama-server" on PATH. Every place that runs the binary (launching
+// Instances and the build fingerprint) uses it.
+func WithLlamaServerPath(path string) Option {
+	return func(r *RealHost) {
+		r.llamaServerPath = path
+	}
+}
+
+// ResolveLlamaServer returns the absolute path of the llama-server binary that
+// will be run, or an error wrapping ErrLlamaServerNotFound that tells the
+// operator how to fix it.
+func (r *RealHost) ResolveLlamaServer() (string, error) {
+	name := r.llamaServerPath
+	configured := name != ""
+	if !configured {
+		name = DefaultLlamaServer
+	}
+	path, err := exec.LookPath(name)
+	if err != nil {
+		hint := "put llama-server on PATH, or set -llama-server / HAKARI_LLAMA_SERVER to its path"
+		if configured {
+			return "", fmt.Errorf("%w: %q is not an executable file (%v); %s", ErrLlamaServerNotFound, name, err, hint)
+		}
+		return "", fmt.Errorf("%w on PATH; %s", ErrLlamaServerNotFound, hint)
+	}
+	if abs, absErr := filepath.Abs(path); absErr == nil {
+		path = abs
+	}
+	return path, nil
 }
 
 // Option configures a RealHost.
@@ -100,7 +151,28 @@ func (r *RealHost) llamaBuildID() string {
 			return id
 		}
 	}
-	return detectLlamaServerBuildID()
+	path, err := r.ResolveLlamaServer()
+	if err != nil {
+		return "unknown"
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return detectLlamaServerBuildID(path)
+	}
+	// Running "llama-server --version" costs tens of milliseconds and the
+	// answer only changes when the binary does, so remember it per file version.
+	key := buildKey{path: path, size: info.Size(), modTime: info.ModTime()}
+	r.buildMu.Lock()
+	defer r.buildMu.Unlock()
+	if id, ok := r.buildCache[key]; ok {
+		return id
+	}
+	id := detectLlamaServerBuildID(path)
+	if r.buildCache == nil {
+		r.buildCache = make(map[buildKey]string)
+	}
+	r.buildCache[key] = id
+	return id
 }
 
 // Fingerprint returns a stable identifier for the host hardware.
@@ -129,20 +201,42 @@ func (r *RealHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 		return nil, fmt.Errorf("preparing argv: %w", err)
 	}
 
+	// The logical command "llama-server" runs the configured binary. Any
+	// other argv[0] is an explicit executable and is used as given.
+	if finalArgv[0] == DefaultLlamaServer {
+		bin, err := r.ResolveLlamaServer()
+		if err != nil {
+			return nil, err
+		}
+		finalArgv[0] = bin
+	}
+
 	cmd := exec.CommandContext(ctx, finalArgv[0], finalArgv[1:]...)
 
-	stderrPipe, err := cmd.StderrPipe()
+	// Own the pipe instead of using cmd.StderrPipe: that contract says all
+	// reads must finish before Wait, which a concurrent Wait goroutine cannot
+	// honour, so the final (most useful) stderr lines could be lost.
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("creating stderr pipe: %w", err)
 	}
+	cmd.Stderr = pw
+	configureChild(cmd)
 
-	if err := cmd.Start(); err != nil {
+	if err := startCmd(cmd); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
 		return nil, fmt.Errorf("starting subprocess %s: %w", finalArgv[0], err)
 	}
+	// The child holds its own copy; closing ours lets the reader see EOF when
+	// the child (and anything that inherited stderr) is gone.
+	_ = pw.Close()
 
 	targetURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
 	if err != nil {
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = pr.Close()
 		return nil, fmt.Errorf("parsing instance target url: %w", err)
 	}
 
@@ -154,10 +248,25 @@ func (r *RealHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 		done: done,
 	}
 
-	go inst.scanStderr(stderrPipe)
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		inst.scanStderr(pr)
+	}()
 
 	go func() {
 		waitErr := cmd.Wait()
+		// Let the reader drain what the child wrote before it died. A
+		// grandchild that inherited stderr could keep the pipe open, so bound
+		// the wait and then cut the pipe.
+		select {
+		case <-scanDone:
+		case <-time.After(stderrDrainTimeout):
+			_ = pr.Close()
+			<-scanDone
+		}
+		_ = pr.Close()
+
 		inst.mu.Lock()
 		defer inst.mu.Unlock()
 		if inst.stopped {
@@ -169,7 +278,7 @@ func (r *RealHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 			if errors.As(waitErr, &exitErr) {
 				exitCode = exitErr.ExitCode()
 			}
-			isOOM := isOOMFailure(waitErr, stderrStr)
+			isOOM := inst.oomSeen || isOOMFailure(waitErr, stderrStr)
 			inst.exitErr = &ProcessError{
 				ExitCode: exitCode,
 				OOM:      isOOM,
@@ -184,6 +293,10 @@ func (r *RealHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 
 	return inst, nil
 }
+
+// stderrDrainTimeout bounds how long, after the child exits, we wait for its
+// stderr to reach EOF.
+const stderrDrainTimeout = 2 * time.Second
 
 func detectAccelerators() ([]Accelerator, error) {
 	if path, err := exec.LookPath("nvidia-smi"); err == nil && path != "" {
@@ -244,9 +357,8 @@ func detectAccelerators() ([]Accelerator, error) {
 	return []Accelerator{}, nil
 }
 
-func detectLlamaServerBuildID() string {
-	path, err := exec.LookPath("llama-server")
-	if err != nil || path == "" {
+func detectLlamaServerBuildID(path string) string {
+	if path == "" {
 		return "unknown"
 	}
 
@@ -274,32 +386,57 @@ func detectLlamaServerBuildID() string {
 	return "unknown"
 }
 
-func isOOMFailure(waitErr error, stderr string) bool {
-	if isOOMSignal(waitErr) {
-		return true
-	}
+// oomPatterns are lower-case substrings that identify an out-of-memory failure
+// in llama-server / ggml output. They are deliberately specific: a bare
+// "failed to allocate" would also match unrelated failures (a port, a file).
+var oomPatterns = []string{
+	"out of memory",
+	"cuda error: out of memory",
+	"failed to allocate memory",
+	"std::bad_alloc",
+	"ggml_cuda_host_malloc: failed to allocate",
+	"ggml_backend_buffer_init: failed to allocate",
+	"not enough memory",
+	"insufficient memory",
+	"alloc_buffer: failed to allocate",
+	"failed to allocate buffer of size",
+	"cannot allocate memory",
+	// ggml aborts here when the allocation of its scheduler's context buffer
+	// fails, which only happens when memory is exhausted.
+	"ggml_assert(sched->context_buffer != null)",
+	"erroroutofdevicememory",
+	"erroroutofhostmemory",
+	"oom-killer",
+}
 
-	lower := strings.ToLower(stderr)
-	oomPatterns := []string{
-		"out of memory",
-		"cuda error: out of memory",
-		"failed to allocate memory",
-		"std::bad_alloc",
-		"ggml_cuda_host_malloc: failed to allocate",
-		"ggml_backend_buffer_init: failed to allocate",
-		"not enough memory",
-		"alloc_buffer: failed to allocate",
-		"cannot allocate memory",
-		"oom-killer",
-	}
+// oomBuffersRE matches e.g. "failed to allocate compute pp buffers" and
+// "failed to allocate compute buffers" (llama_init_from_model / sched_reserve).
+var oomBuffersRE = regexp.MustCompile(`failed to allocate [^\n]*\bbuffers?\b`)
 
+// threadExhaustionRE matches the abort llama-server dies with when it cannot
+// create a thread because address space or memory is exhausted (for example
+// under `ulimit -v`): "terminate called after throwing an instance of
+// 'std::system_error'" followed by "what(): Resource temporarily unavailable".
+// Each message alone is too generic to count, so both must appear.
+var threadExhaustionRE = regexp.MustCompile(`(?s)std::system_error.{0,200}resource temporarily unavailable`)
+
+// lineIsOOM reports whether one stderr line (any case) is an out-of-memory
+// message.
+func lineIsOOM(line string) bool {
+	lower := strings.ToLower(line)
 	for _, pattern := range oomPatterns {
 		if strings.Contains(lower, pattern) {
 			return true
 		}
 	}
+	return oomBuffersRE.MatchString(lower)
+}
 
-	return false
+func isOOMFailure(waitErr error, stderr string) bool {
+	if isOOMSignal(waitErr) {
+		return true
+	}
+	return lineIsOOM(stderr) || threadExhaustionRE.MatchString(strings.ToLower(stderr))
 }
 
 func prepareArgv(argv []string) ([]string, int, error) {
@@ -362,7 +499,8 @@ type realInstance struct {
 	mu        sync.Mutex
 	exitErr   error
 	stopped   bool
-	stderrBuf bytes.Buffer
+	stderrBuf tailBuffer
+	oomSeen   bool
 	vramObs   int64
 }
 
@@ -374,37 +512,89 @@ var vramRegexes = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)VRAM\s+buffer\s+size\s*=\s*([\d.]+)\s*(MiB|GiB|B)`),
 }
 
+// maxStderrTail is how much of the child's stderr is retained: the most
+// recent bytes, which are the ones that explain a crash.
+const maxStderrTail = 64 * 1024
+
+// stderrReadChunk is the read buffer size. Lines longer than this are handled
+// in pieces so one over-long line can never stop the pipe being drained.
+const stderrReadChunk = 64 * 1024
+
+// tailBuffer keeps only the last maxStderrTail bytes written to it.
+type tailBuffer struct {
+	b []byte
+}
+
+func (t *tailBuffer) WriteString(s string) {
+	t.b = append(t.b, s...)
+	// Trim lazily so appends stay amortised O(1), but never let it grow past
+	// twice the cap.
+	if len(t.b) > 2*maxStderrTail {
+		t.trim()
+	}
+}
+
+func (t *tailBuffer) trim() {
+	if len(t.b) > maxStderrTail {
+		t.b = append(t.b[:0], t.b[len(t.b)-maxStderrTail:]...)
+	}
+}
+
+func (t *tailBuffer) String() string {
+	t.trim()
+	return string(t.b)
+}
+
+// scanStderr drains reader until EOF, retaining a bounded tail and noting VRAM
+// figures and out-of-memory messages. It never stops early: a line longer
+// than the read buffer is processed in pieces rather than aborting the loop
+// (bufio.Scanner would stop on it, the pipe would fill, and the child would
+// block on its next write).
 func (r *realInstance) scanStderr(reader io.Reader) {
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := scanner.Text()
+	br := bufio.NewReaderSize(reader, stderrReadChunk)
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if len(chunk) > 0 {
+			r.consumeStderr(string(chunk))
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return
+		}
+	}
+}
 
-		r.mu.Lock()
-		r.stderrBuf.WriteString(line)
-		r.stderrBuf.WriteByte('\n')
+func (r *realInstance) consumeStderr(line string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
-		for _, re := range vramRegexes {
-			matches := re.FindStringSubmatch(line)
-			if len(matches) >= 3 {
-				val, parseErr := strconv.ParseFloat(matches[1], 64)
-				unit := strings.ToUpper(matches[2])
-				if parseErr == nil && val > 0 {
-					var b int64
-					switch unit {
-					case "GIB":
-						b = int64(val * 1024 * 1024 * 1024)
-					case "MIB":
-						b = int64(val * 1024 * 1024)
-					case "B":
-						b = int64(val)
-					}
-					if b > r.vramObs {
-						r.vramObs = b
-					}
+	r.stderrBuf.WriteString(line)
+	if !r.oomSeen && lineIsOOM(line) {
+		r.oomSeen = true
+	}
+
+	for _, re := range vramRegexes {
+		matches := re.FindStringSubmatch(line)
+		if len(matches) >= 3 {
+			val, parseErr := strconv.ParseFloat(matches[1], 64)
+			unit := strings.ToUpper(matches[2])
+			if parseErr == nil && val > 0 {
+				var b int64
+				switch unit {
+				case "GIB":
+					b = int64(val * 1024 * 1024 * 1024)
+				case "MIB":
+					b = int64(val * 1024 * 1024)
+				case "B":
+					b = int64(val)
+				}
+				if b > r.vramObs {
+					r.vramObs = b
 				}
 			}
 		}
-		r.mu.Unlock()
 	}
 }
 

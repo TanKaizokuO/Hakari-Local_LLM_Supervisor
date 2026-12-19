@@ -19,7 +19,7 @@ written down rather than removed), **not done** (left for later).
 | K6 | must | No linter in CI and four staticcheck findings. | done: `9c959de` |
 | K7 | must | README missing install, prerequisites, flags, examples and limitations. | done: README rewritten in the documentation commit of this branch |
 | K8 | must | No demo. | done: `docs/demo.md`, a real transcript, with an excerpt in the README |
-| K9 | must | Module path did not match the repository name, so `go install` could not work; release v0.1.0 notes were stale. | done for the module path: `fafc2c7`. not done: the v0.2.0 tag and release notes are not published yet (the notes are drafted) |
+| K9 | must | Module path did not match the repository name, so `go install` could not work; release v0.1.0 notes were stale. | done: module path in `fafc2c7`, and [v0.2.0](https://github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/releases/tag/v0.2.0) is tagged and released with its own notes. The old v0.1.0 notes were not edited |
 | K10 | nice | `keep_alive: 0` with no prompt generated text instead of unloading. | done: `7d87740` (an empty prompt also loads without generating) |
 | K11 | nice | Unbounded stderr buffer; a very long stderr line stopped the drain. | done: `ae7d84a` |
 | K12 | nice | A force-killed hakari left `llama-server` running. | done on Linux: `8942b96`. documented for macOS and Windows |

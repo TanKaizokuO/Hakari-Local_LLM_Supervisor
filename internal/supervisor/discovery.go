@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/TanKaizokuO/hakari/internal/gguf"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/gguf"
 )
 
 // Model represents a physical .gguf file discovered on disk.

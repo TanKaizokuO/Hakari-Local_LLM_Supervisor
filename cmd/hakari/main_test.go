@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/hakari/internal/gguf"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/gguf"
 )
 
 func createTestModelFile(t *testing.T, dir, filename string) string {

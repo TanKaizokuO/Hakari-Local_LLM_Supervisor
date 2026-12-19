@@ -7,7 +7,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/TanKaizokuO/hakari/internal/gguf"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/gguf"
 )
 
 func TestReadHeader_Valid(t *testing.T) {

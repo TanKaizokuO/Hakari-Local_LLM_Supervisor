@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TanKaizokuO/hakari/internal/host"
-	"github.com/TanKaizokuO/hakari/internal/supervisor"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/host"
+	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/supervisor"
 )
 
 func listedModelIDs(t *testing.T, sup *supervisor.Supervisor) []string {

@@ -26,8 +26,9 @@ import (
 	"time"
 )
 
-const defaultOOM = "ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 17179869184\n" +
-	"llama_init_from_model: failed to allocate compute pp buffers\n"
+const defaultOOM = "llama_kv_cache: failed to allocate buffer of size 17179869184\n" +
+	"llama_init_from_model: failed to allocate compute pp buffers\n" +
+	"common_init_from_params: failed to create context with model\n"
 
 func main() {
 	args := os.Args[1:]

@@ -131,18 +131,29 @@ func (r *RealHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 
 	cmd := exec.CommandContext(ctx, finalArgv[0], finalArgv[1:]...)
 
-	stderrPipe, err := cmd.StderrPipe()
+	// Own the pipe instead of using cmd.StderrPipe: that contract says all
+	// reads must finish before Wait, which a concurrent Wait goroutine cannot
+	// honour, so the final (most useful) stderr lines could be lost.
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("creating stderr pipe: %w", err)
 	}
+	cmd.Stderr = pw
 
 	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
 		return nil, fmt.Errorf("starting subprocess %s: %w", finalArgv[0], err)
 	}
+	// The child holds its own copy; closing ours lets the reader see EOF when
+	// the child (and anything that inherited stderr) is gone.
+	_ = pw.Close()
 
 	targetURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
 	if err != nil {
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = pr.Close()
 		return nil, fmt.Errorf("parsing instance target url: %w", err)
 	}
 
@@ -154,10 +165,25 @@ func (r *RealHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 		done: done,
 	}
 
-	go inst.scanStderr(stderrPipe)
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		inst.scanStderr(pr)
+	}()
 
 	go func() {
 		waitErr := cmd.Wait()
+		// Let the reader drain what the child wrote before it died. A
+		// grandchild that inherited stderr could keep the pipe open, so bound
+		// the wait and then cut the pipe.
+		select {
+		case <-scanDone:
+		case <-time.After(stderrDrainTimeout):
+			_ = pr.Close()
+			<-scanDone
+		}
+		_ = pr.Close()
+
 		inst.mu.Lock()
 		defer inst.mu.Unlock()
 		if inst.stopped {
@@ -169,7 +195,7 @@ func (r *RealHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 			if errors.As(waitErr, &exitErr) {
 				exitCode = exitErr.ExitCode()
 			}
-			isOOM := isOOMFailure(waitErr, stderrStr)
+			isOOM := inst.oomSeen || isOOMFailure(waitErr, stderrStr)
 			inst.exitErr = &ProcessError{
 				ExitCode: exitCode,
 				OOM:      isOOM,
@@ -184,6 +210,10 @@ func (r *RealHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 
 	return inst, nil
 }
+
+// stderrDrainTimeout bounds how long, after the child exits, we wait for its
+// stderr to reach EOF.
+const stderrDrainTimeout = 2 * time.Second
 
 func detectAccelerators() ([]Accelerator, error) {
 	if path, err := exec.LookPath("nvidia-smi"); err == nil && path != "" {
@@ -274,32 +304,47 @@ func detectLlamaServerBuildID() string {
 	return "unknown"
 }
 
-func isOOMFailure(waitErr error, stderr string) bool {
-	if isOOMSignal(waitErr) {
-		return true
-	}
+// oomPatterns are lower-case substrings that identify an out-of-memory failure
+// in llama-server / ggml output. They are deliberately specific: a bare
+// "failed to allocate" would also match unrelated failures (a port, a file).
+var oomPatterns = []string{
+	"out of memory",
+	"cuda error: out of memory",
+	"failed to allocate memory",
+	"std::bad_alloc",
+	"ggml_cuda_host_malloc: failed to allocate",
+	"ggml_backend_buffer_init: failed to allocate",
+	"not enough memory",
+	"insufficient memory",
+	"alloc_buffer: failed to allocate",
+	"failed to allocate buffer of size",
+	"cannot allocate memory",
+	"erroroutofdevicememory",
+	"erroroutofhostmemory",
+	"oom-killer",
+}
 
-	lower := strings.ToLower(stderr)
-	oomPatterns := []string{
-		"out of memory",
-		"cuda error: out of memory",
-		"failed to allocate memory",
-		"std::bad_alloc",
-		"ggml_cuda_host_malloc: failed to allocate",
-		"ggml_backend_buffer_init: failed to allocate",
-		"not enough memory",
-		"alloc_buffer: failed to allocate",
-		"cannot allocate memory",
-		"oom-killer",
-	}
+// oomBuffersRE matches e.g. "failed to allocate compute pp buffers" and
+// "failed to allocate compute buffers" (llama_init_from_model / sched_reserve).
+var oomBuffersRE = regexp.MustCompile(`failed to allocate [^\n]*\bbuffers?\b`)
 
+// lineIsOOM reports whether one stderr line (any case) is an out-of-memory
+// message.
+func lineIsOOM(line string) bool {
+	lower := strings.ToLower(line)
 	for _, pattern := range oomPatterns {
 		if strings.Contains(lower, pattern) {
 			return true
 		}
 	}
+	return oomBuffersRE.MatchString(lower)
+}
 
-	return false
+func isOOMFailure(waitErr error, stderr string) bool {
+	if isOOMSignal(waitErr) {
+		return true
+	}
+	return lineIsOOM(stderr)
 }
 
 func prepareArgv(argv []string) ([]string, int, error) {
@@ -363,6 +408,7 @@ type realInstance struct {
 	exitErr   error
 	stopped   bool
 	stderrBuf bytes.Buffer
+	oomSeen   bool
 	vramObs   int64
 }
 
@@ -382,6 +428,9 @@ func (r *realInstance) scanStderr(reader io.Reader) {
 		r.mu.Lock()
 		r.stderrBuf.WriteString(line)
 		r.stderrBuf.WriteByte('\n')
+		if !r.oomSeen && lineIsOOM(line) {
+			r.oomSeen = true
+		}
 
 		for _, re := range vramRegexes {
 			matches := re.FindStringSubmatch(line)

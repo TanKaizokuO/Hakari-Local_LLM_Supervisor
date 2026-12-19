@@ -82,6 +82,7 @@ type residentInstance struct {
 	activeCount int
 	maxSlots    int
 	draining    bool
+	exitNoted   bool // an unrequested exit was already logged
 	stopped     bool
 	idleTimer   *time.Timer
 	timerActive bool
@@ -1435,6 +1436,9 @@ func (s *Supervisor) getOrLaunchInstance(ctx context.Context, m Model) (host.Ins
 		if resInst, ok := s.instances[m.ID]; ok && resInst != nil {
 			select {
 			case <-resInst.inst.Done():
+				if noteUnrequestedExit(m.ID, resInst) {
+					s.crashed[m.ID] = true
+				}
 				resInst.stopTimerAndMarkStopped()
 				delete(s.instances, m.ID)
 			default:
@@ -1583,21 +1587,31 @@ func (s *Supervisor) getOrLaunchInstance(ctx context.Context, m Model) (host.Ins
 	}
 }
 
-// watchForCrash logs, and remembers for the relaunch message, an Instance that
-// exits on its own rather than because the Supervisor stopped it.
-func (s *Supervisor) watchForCrash(modelID string, ri *residentInstance) {
-	<-ri.inst.Done()
+// noteUnrequestedExit logs, once, an Instance that exited on its own rather
+// than because the Supervisor stopped it, and reports whether this call was
+// the one that noticed. Callers record it in s.crashed under s.mu.
+func noteUnrequestedExit(modelID string, ri *residentInstance) bool {
 	ri.mu.Lock()
-	stoppedByUs := ri.stopped
-	ri.mu.Unlock()
-	if stoppedByUs {
-		return
+	if ri.stopped || ri.exitNoted {
+		ri.mu.Unlock()
+		return false
 	}
+	ri.exitNoted = true
+	ri.mu.Unlock()
 	err := ri.inst.Err()
 	slog.Warn("instance crashed", "model_id", modelID, "oom", host.IsOOM(err), "err", err)
-	s.mu.Lock()
-	s.crashed[modelID] = true
-	s.mu.Unlock()
+	return true
+}
+
+// watchForCrash notices an Instance that dies while idle, so the crash is
+// logged when it happens and the next launch can say it is a relaunch.
+func (s *Supervisor) watchForCrash(modelID string, ri *residentInstance) {
+	<-ri.inst.Done()
+	if noteUnrequestedExit(modelID, ri) {
+		s.mu.Lock()
+		s.crashed[modelID] = true
+		s.mu.Unlock()
+	}
 }
 
 func (s *Supervisor) evictLRULocked() {

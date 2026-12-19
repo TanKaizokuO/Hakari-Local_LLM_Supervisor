@@ -6,6 +6,8 @@
 //
 //	oom_ngl_above  integer N: exit with an out-of-memory error when -ngl > N
 //	oom_msg        stderr text to print for that error (default: a real one)
+//	crash_ctx_above integer N: start and pass /health when -c > N, but die with
+//	               an out-of-memory error on the first completion/embedding request
 //	slow_ms        integer: delay every chat completion by this many ms
 //
 // Every start appends its pid to $FAKE_LLAMA_CTL/pids and its argv to
@@ -40,7 +42,7 @@ func main() {
 		}
 	}
 
-	port, ngl := 0, 0
+	port, ngl, ctxSize := 0, 0, 0
 	embeddings := false
 	for _, a := range args {
 		if a == "--embeddings" || a == "--embedding" {
@@ -51,6 +53,8 @@ func main() {
 		switch args[i] {
 		case "--port":
 			port, _ = strconv.Atoi(args[i+1])
+		case "-c":
+			ctxSize, _ = strconv.Atoi(args[i+1])
 		case "-ngl":
 			ngl, _ = strconv.Atoi(args[i+1])
 		}
@@ -73,6 +77,15 @@ func main() {
 		}
 	}
 
+	// crashOnFirstRequest makes a configuration that is too big look healthy
+	// until a real request forces llama.cpp to allocate its compute buffers.
+	crashOnFirstRequest := func() {
+		if n, ok := readInt(ctl + "/crash_ctx_above"); ok && ctxSize > n {
+			fmt.Fprint(os.Stderr, defaultOOM)
+			os.Exit(1)
+		}
+	}
+
 	var served atomic.Int64
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -82,6 +95,7 @@ func main() {
 		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		crashOnFirstRequest()
 		if n, ok := readInt(ctl + "/slow_ms"); ok {
 			time.Sleep(time.Duration(n) * time.Millisecond)
 		}
@@ -90,10 +104,12 @@ func main() {
 		_, _ = fmt.Fprintf(w, `{"object":"chat.completion","pid":%d,"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`, os.Getpid())
 	})
 	mux.HandleFunc("/v1/completions", func(w http.ResponseWriter, r *http.Request) {
+		crashOnFirstRequest()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"object":"text_completion","choices":[{"index":0,"text":"hi","finish_reason":"length"}]}`))
 	})
 	mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
+		crashOnFirstRequest()
 		w.Header().Set("Content-Type", "application/json")
 		if !embeddings {
 			w.WriteHeader(http.StatusNotImplemented)

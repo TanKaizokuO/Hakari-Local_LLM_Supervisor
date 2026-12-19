@@ -51,3 +51,39 @@ func TestE2E_UnservableModelReportsOutOfMemory(t *testing.T) {
 		t.Fatalf("want 500 unservable, got %d: %s", code, body)
 	}
 }
+
+func finalLaunch(t *testing.T, e *env) string {
+	t.Helper()
+	launches, _ := os.ReadFile(filepath.Join(e.ctl, "launches"))
+	lines := strings.Split(strings.TrimSpace(string(launches)), "\n")
+	return lines[len(lines)-1]
+}
+
+// Tuning must not accept a configuration that passes /health but dies on its
+// first real request: it steps down to a smaller context instead.
+func TestE2E_TuningProvesConfigWithARealRequest(t *testing.T) {
+	e := newEnv(t, setup{nlayers: 4})
+	e.setCtl("crash_ctx_above", "1500")
+	code, body := e.chat()
+	if code != http.StatusOK {
+		t.Fatalf("first request after tuning: status %d: %s", code, body)
+	}
+	if final := finalLaunch(t, e); !strings.Contains(final, "-c 1024 ") {
+		t.Fatalf("want tuning to settle on -c 1024, got %q", final)
+	}
+	if live := e.alivePids(); len(live) != 1 {
+		t.Fatalf("want one live instance, got %v", live)
+	}
+}
+
+func TestE2E_TuningProofUsesEmbeddingForEmbeddingModels(t *testing.T) {
+	e := newEnv(t, setup{nlayers: 4, arch: "bert"})
+	e.setCtl("crash_ctx_above", "1500")
+	code, body := e.post("/v1/embeddings", map[string]any{"model": e.model, "input": "x"})
+	if code != http.StatusOK || !strings.Contains(body, "0.25") {
+		t.Fatalf("status %d: %s", code, body)
+	}
+	if final := finalLaunch(t, e); !strings.Contains(final, "-c 1024 ") {
+		t.Fatalf("want -c 1024, got %q", final)
+	}
+}

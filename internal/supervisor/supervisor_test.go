@@ -439,6 +439,11 @@ func TestV1ChatCompletions_RequestCancellationPropagatesToInstance(t *testing.T)
 	cancelledCh := make(chan struct{}, 1)
 	fakeHost.SetOnLaunch(func(argv []string) (http.Handler, error) {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				// Health checks and tuning proof requests are not under test.
+				host.DefaultMockHandler(w, r)
+				return
+			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			flusher, _ := w.(http.Flusher)

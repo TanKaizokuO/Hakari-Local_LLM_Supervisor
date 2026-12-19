@@ -1642,6 +1642,66 @@ func (s *Supervisor) launchConfig(lifeCtx, waitCtx context.Context, m Model, cfg
 	return newInst, nil
 }
 
+// proofTimeout caps the single request an accepted configuration must answer.
+const proofTimeout = 60 * time.Second
+
+// proveInstance sends one minimal real request (a one-token completion, or a
+// one-input embedding for embedding models) to inst. A configuration that
+// passes /health can still crash on its first real request, because llama.cpp
+// allocates compute buffers lazily. A transport failure followed by the
+// process exiting is returned as the process's own error, so an out-of-memory
+// crash is classified like one at launch. Any HTTP response, whatever its
+// status, proves the process survived and counts as success.
+func (s *Supervisor) proveInstance(ctx context.Context, m Model, inst host.Instance) error {
+	path, body := "/v1/completions", `{"prompt":"Hi","max_tokens":1,"temperature":0}`
+	if s.embeddingsEnabled(m) {
+		path, body = "/v1/embeddings", `{"input":"Hi"}`
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, proofTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, inst.URL().String()+path, strings.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+	if err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 500 {
+			slog.Warn("tuning proof request returned a server error", "model", m.ID, "status", resp.StatusCode)
+		}
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	select {
+	case <-inst.Done():
+	case <-time.After(3 * time.Second):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if perr := inst.Err(); perr != nil {
+		return fmt.Errorf("instance failed its first request: %w", perr)
+	}
+	return fmt.Errorf("instance failed its first request: %w", err)
+}
+
+// launchProven is launchConfig followed by proveInstance. When the proof
+// fails the Instance is stopped and the error returned.
+func (s *Supervisor) launchProven(lifeCtx, waitCtx context.Context, m Model, cfg tunableFlags) (host.Instance, error) {
+	inst, err := s.launchConfig(lifeCtx, waitCtx, m, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.proveInstance(waitCtx, m, inst); err != nil {
+		_ = stopInstance(context.Background(), inst, 5*time.Second)
+		return nil, err
+	}
+	return inst, nil
+}
+
 func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, error) {
 	s.tuningMu.Lock()
 	defer s.tuningMu.Unlock()
@@ -1749,7 +1809,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 		s.tuningProbeCount++
 		s.mu.Unlock()
 
-		inst, err := s.launchConfig(s.lifeCtx, budgetCtx, m, cfg)
+		inst, err := s.launchProven(s.lifeCtx, budgetCtx, m, cfg)
 		if err == nil {
 			entry := TuningEntry{
 				ModelID:      m.ID,
@@ -1802,7 +1862,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			s.tuningProbeCount++
 			s.mu.Unlock()
 
-			probeInst, err := s.launchConfig(budgetCtx, budgetCtx, m, cfg)
+			probeInst, err := s.launchProven(budgetCtx, budgetCtx, m, cfg)
 
 			if err == nil {
 				bestCfg = cfg
@@ -1831,13 +1891,18 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			s.tuningProbeCount++
 			s.mu.Unlock()
 
-			finalInst, err := s.launchConfig(s.lifeCtx, budgetCtx, m, bestCfg)
+			finalInst, err := s.launchProven(s.lifeCtx, budgetCtx, m, bestCfg)
 			if err != nil {
 				if budgetCtx.Err() != nil {
 					if loadCtx.Err() != nil {
 						return nil, loadCtx.Err()
 					}
 					return fallback(budgetCtx.Err().Error())
+				}
+				if host.IsOOM(err) {
+					// It passed as a probe but ran out of memory now: step down.
+					lastErr = err
+					continue
 				}
 				return nil, fmt.Errorf("failed to launch best tuned configuration: %w", err)
 			}

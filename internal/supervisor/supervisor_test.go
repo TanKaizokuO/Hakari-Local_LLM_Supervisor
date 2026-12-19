@@ -1788,7 +1788,7 @@ func TestSupervisor_V1Completions(t *testing.T) {
 
 func TestSupervisor_V1Embeddings(t *testing.T) {
 	tmpDir := t.TempDir()
-	writeTestGGUF(t, tmpDir, "llama-3-8b.q4_k_m.gguf", "llama", "Q4_K_M")
+	writeTestGGUF(t, tmpDir, "llama-3-8b.q4_k_m.gguf", "bert", "Q4_K_M") // embedding architecture
 
 	srv, fakeHost := newTestServer(t, tmpDir)
 	defer srv.Close()

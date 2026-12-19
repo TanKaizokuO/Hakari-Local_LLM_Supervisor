@@ -1,6 +1,6 @@
 // Command fakellama is a tiny stand-in for llama-server used by the end-to-end
 // tests. It speaks just enough HTTP for hakari (/health, /v1/chat/completions,
-// /v1/models), exits cleanly on SIGTERM/SIGINT, and can be told to crash or to
+// /v1/completions, /v1/embeddings, /v1/models), exits cleanly on SIGTERM/SIGINT, and can be told to crash or to
 // fail with llama.cpp style out-of-memory messages through files in the
 // directory named by FAKE_LLAMA_CTL:
 //
@@ -41,6 +41,12 @@ func main() {
 	}
 
 	port, ngl := 0, 0
+	embeddings := false
+	for _, a := range args {
+		if a == "--embeddings" || a == "--embedding" {
+			embeddings = true
+		}
+	}
 	for i := 0; i < len(args)-1; i++ {
 		switch args[i] {
 		case "--port":
@@ -82,6 +88,19 @@ func main() {
 		fmt.Fprintf(os.Stderr, "request %d served\n", served.Add(1))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"object":"chat.completion","pid":%d,"choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`, os.Getpid())
+	})
+	mux.HandleFunc("/v1/completions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"text_completion","choices":[{"index":0,"text":"hi","finish_reason":"length"}]}`))
+	})
+	mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !embeddings {
+			w.WriteHeader(http.StatusNotImplemented)
+			_, _ = w.Write([]byte(`{"error":{"code":501,"message":"This server does not support embeddings. Start it with --embeddings","type":"not_supported_error"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.25,-0.5,0.75]}]}`))
 	})
 	mux.HandleFunc("/_crash", func(w http.ResponseWriter, r *http.Request) {
 		os.Exit(137)

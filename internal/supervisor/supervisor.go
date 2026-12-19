@@ -745,6 +745,29 @@ func (s *Supervisor) resolveArgv(m Model) []string {
 	return nil
 }
 
+// argvEnablesEmbeddings reports whether argv already asks llama-server for
+// embeddings (--embedding, --embeddings or any --pooling setting).
+func argvEnablesEmbeddings(argv []string) bool {
+	for _, a := range argv {
+		if a == "--embedding" || a == "--embeddings" || a == "--pooling" || strings.HasPrefix(a, "--pooling=") {
+			return true
+		}
+	}
+	return false
+}
+
+// embeddingsEnabled reports whether m's Instance serves embeddings: it is an
+// embedding model, or the operator's argv turns them on.
+func (s *Supervisor) embeddingsEnabled(m Model) bool {
+	return m.Embedding || argvEnablesEmbeddings(s.resolveArgv(m))
+}
+
+func embeddingsDisabledMessage(m Model) string {
+	return fmt.Sprintf("model %q is not an embedding model, so embeddings are not enabled for it; "+
+		"use an embedding model (for example a nomic-embed-text or all-MiniLM-L6-v2 GGUF), "+
+		"or enable them for this model with \"argv\": [\"--embeddings\"] in the config file", m.ID)
+}
+
 // resolvePin returns the Tunable Flags m is pinned to, if the operator
 // configured a Pin. loadConfig already rejected any config where the Pin is
 // set but CtxLen or Offload is nil, so both pointers are safe to dereference
@@ -1187,6 +1210,10 @@ func (s *Supervisor) handleV1OpenAIProxy(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
+	if r.URL.Path == "/v1/embeddings" && !s.embeddingsEnabled(model) {
+		writeOpenAIError(w, http.StatusBadRequest, embeddingsDisabledMessage(model), "model", "embeddings_not_enabled")
+		return
+	}
 
 	inst, release, err := s.getOrLaunchInstance(r.Context(), model)
 	if err != nil {
@@ -1593,7 +1620,11 @@ func (s *Supervisor) launchConfig(lifeCtx, waitCtx context.Context, m Model, cfg
 		flagNGPULayersShort, strconv.FormatUint(cfg.Offload, 10),
 		flagParallelShort, strconv.Itoa(s.resolveSlots(m)),
 	}
-	argv = append(argv, s.resolveArgv(m)...)
+	extra := s.resolveArgv(m)
+	if m.Embedding && !argvEnablesEmbeddings(extra) {
+		argv = append(argv, "--embeddings")
+	}
+	argv = append(argv, extra...)
 
 	newInst, err := s.host.Launch(lifeCtx, argv)
 	if err != nil {

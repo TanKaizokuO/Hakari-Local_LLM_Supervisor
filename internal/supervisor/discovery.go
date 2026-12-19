@@ -32,6 +32,7 @@ type Model struct {
 	ContextLength uint64    `json:"context_length"` // GGUF context length
 	BlockCount    uint64    `json:"block_count"`    // GGUF block count (layers)
 	Quantization  string    `json:"quantization"`   // Raw GGUF quantization string (e.g. "Q4_K_M")
+	Embedding     bool      `json:"embedding"`      // GGUF is an embedding model (launched with --embeddings)
 }
 
 var (
@@ -213,6 +214,7 @@ func inspectFile(path string, d fs.DirEntry) (Model, bool, error) {
 		ContextLength: hdr.Metadata.ContextLength,
 		BlockCount:    hdr.Metadata.BlockCount,
 		Quantization:  hdr.Metadata.Quantization,
+		Embedding:     hdr.Metadata.Embedding,
 	}
 	m.Digest = computeDigest(m)
 

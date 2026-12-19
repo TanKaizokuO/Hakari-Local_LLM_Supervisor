@@ -65,6 +65,7 @@ type setup struct {
 	pin     bool          // pin ctx/offload via config so tuning is skipped
 	ttl     time.Duration // idle TTL (0 = default)
 	nlayers uint32
+	arch    string // GGUF architecture (default "llama")
 }
 
 func newEnv(t *testing.T, s setup) *env {
@@ -80,10 +81,13 @@ func newEnv(t *testing.T, s setup) *env {
 	if s.nlayers == 0 {
 		s.nlayers = 8
 	}
+	if s.arch == "" {
+		s.arch = "llama"
+	}
 	data := gguf.CreateTestGGUF(gguf.FixtureParams{
-		Architecture:  "llama",
+		Architecture:  s.arch,
 		ContextLength: 4096,
-		ExtraKV:       map[string]any{"llama.block_count": s.nlayers},
+		ExtraKV:       map[string]any{s.arch + ".block_count": s.nlayers},
 	})
 	if err := os.WriteFile(filepath.Join(models, "tiny.gguf"), data, 0o644); err != nil {
 		t.Fatal(err)
@@ -169,6 +173,22 @@ func (e *env) mustChat() {
 	if code, body := e.chat(); code != http.StatusOK {
 		e.t.Fatalf("chat: status %d: %s", code, body)
 	}
+}
+
+// post sends a JSON body to path and returns status and body.
+func (e *env) post(path string, body any) (int, string) {
+	b, _ := json.Marshal(body)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, e.base+path, bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err.Error()
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(out)
 }
 
 // pids lists every fake llama-server pid ever started in this env.

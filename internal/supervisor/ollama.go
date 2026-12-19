@@ -228,6 +228,11 @@ func (s *Supervisor) handleAPIEmbed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.embeddingsEnabled(model) {
+		writeOllamaError(w, http.StatusBadRequest, embeddingsDisabledMessage(model))
+		return
+	}
+
 	ttl, keepAliveSet := parseKeepAlive(req.KeepAlive)
 	if keepAliveSet && ttl != 0 {
 		_ = s.SetModelTTL(model.ID, ttl)

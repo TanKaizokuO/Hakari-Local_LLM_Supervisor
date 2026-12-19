@@ -1214,9 +1214,9 @@ func (s *Supervisor) handleV1OpenAIProxy(w http.ResponseWriter, r *http.Request)
 		var proxyErr error
 		target := lease.inst.URL()
 		proxy := &httputil.ReverseProxy{
-			Director: func(req *http.Request) {
-				req.URL.Scheme = target.Scheme
-				req.URL.Host = target.Host
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(target)
+				pr.Out.Host = pr.In.Host
 			},
 			FlushInterval: -1,
 			ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {

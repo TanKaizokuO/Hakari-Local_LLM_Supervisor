@@ -451,6 +451,10 @@ func (s *Supervisor) handleAPIChat(w http.ResponseWriter, r *http.Request) {
 		stream = *req.Stream
 	}
 
+	if len(req.Messages) == 0 {
+		s.serveLoadOrUnload(w, r, req.Model, req.KeepAlive, true)
+		return
+	}
 	s.serveOllamaCompletion(w, r, req.Model, req.Messages, req.Options, req.KeepAlive, stream, true)
 }
 
@@ -467,6 +471,11 @@ func (s *Supervisor) handleAPIGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Prompt == "" && req.System == "" && req.Template == "" && len(req.Context) == 0 {
+		s.serveLoadOrUnload(w, r, req.Model, req.KeepAlive, false)
+		return
+	}
+
 	messages := make([]ollamaMessage, 0, 2)
 	if req.System != "" {
 		messages = append(messages, ollamaMessage{Role: "system", Content: req.System})
@@ -479,6 +488,68 @@ func (s *Supervisor) handleAPIGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.serveOllamaCompletion(w, r, req.Model, messages, req.Options, req.KeepAlive, stream, false)
+}
+
+// serveLoadOrUnload answers the Ollama idioms that carry no prompt: with
+// keep_alive 0 the model is unloaded without generating anything
+// (done_reason "unload"); otherwise it is loaded and kept resident
+// (done_reason "load"). Nothing is generated either way.
+func (s *Supervisor) serveLoadOrUnload(w http.ResponseWriter, r *http.Request, modelRef string, rawKeepAlive json.RawMessage, isChat bool) {
+	model, err := s.resolveModel(modelRef)
+	if err != nil {
+		var notFound *ModelNotFoundError
+		var ambiguous *AmbiguousModelError
+		switch {
+		case errors.As(err, &notFound):
+			writeOllamaError(w, http.StatusNotFound, fmt.Sprintf("model '%s' not found", notFound.Ref))
+		case errors.As(err, &ambiguous):
+			writeOllamaError(w, http.StatusBadRequest, fmt.Sprintf("model '%s' is ambiguous; available tags: %s", ambiguous.Name, strings.Join(ambiguous.Tags, ", ")))
+		default:
+			writeOllamaError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+
+	ttl, keepAliveSet := parseKeepAlive(rawKeepAlive)
+	reason := "load"
+	start := time.Now()
+	if keepAliveSet && ttl == 0 {
+		reason = "unload"
+		if err := s.evictByID(r.Context(), model.ID, "keep_alive=0"); err != nil {
+			writeOllamaError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		if keepAliveSet {
+			_ = s.SetModelTTL(model.ID, ttl)
+		}
+		_, release, err := s.getOrLaunchInstance(r.Context(), model)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			status := http.StatusInternalServerError
+			if err.Error() == "supervisor is closed" {
+				status = http.StatusServiceUnavailable
+			}
+			writeOllamaError(w, status, err.Error())
+			return
+		}
+		release()
+	}
+
+	created := time.Now().UTC().Format(time.RFC3339Nano)
+	if isChat {
+		writeJSON(w, http.StatusOK, ollamaChatFinalChunk{
+			Model: model.ID, CreatedAt: created, Message: ollamaMessage{Role: "assistant"},
+			Done: true, DoneReason: reason, TotalDuration: int64(time.Since(start)),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, ollamaGenerateFinalChunk{
+		Model: model.ID, CreatedAt: created, Done: true, DoneReason: reason,
+		TotalDuration: int64(time.Since(start)),
+	})
 }
 
 func (s *Supervisor) serveOllamaCompletion(

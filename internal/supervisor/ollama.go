@@ -147,6 +147,11 @@ func (s *Supervisor) handleAPIPs(w http.ResponseWriter, r *http.Request) {
 	models := make([]ollamaPSModel, 0, len(s.instances))
 
 	for id, ri := range s.instances {
+		select {
+		case <-ri.inst.Done():
+			continue // crashed or stopped: not loaded any more
+		default:
+		}
 		m, ok := s.models[id]
 		if !ok {
 			m = Model{
@@ -163,8 +168,11 @@ func (s *Supervisor) handleAPIPs(w http.ResponseWriter, r *http.Request) {
 			vram = alloc.VRAM
 		}
 
+		// The context size the running process was actually launched with.
 		ctxLen := m.ContextLength
-		if te, ok := s.tuned[id]; ok && te.ResultingCtx > 0 {
+		if v, ok := s.instCtx.Load(ri.inst); ok {
+			ctxLen = v.(uint64)
+		} else if te, ok := s.tuned[id]; ok && te.ResultingCtx > 0 {
 			ctxLen = te.ResultingCtx
 		}
 

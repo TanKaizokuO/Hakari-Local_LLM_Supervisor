@@ -278,7 +278,9 @@ func (ri *residentInstance) drainAndStop(ctx context.Context, s *Supervisor, rea
 	s.mu.Unlock()
 
 	slog.Info("draining and stopping instance", "model_id", ri.modelID, "reason", reason)
-	return stopInstance(ctx, ri.inst, 10*time.Second)
+	err := stopInstance(ctx, ri.inst, 10*time.Second)
+	slog.Info("instance stopped", "model_id", ri.modelID, "reason", reason)
+	return err
 }
 
 // logDrainFailure reports a drain error from a call site that has no caller to
@@ -474,6 +476,8 @@ type Supervisor struct {
 	modelsList           []Model
 	instances            map[string]*residentInstance
 	loading              map[string]*pendingInstance
+	crashed              map[string]bool // models whose Instance died on its own and has not been relaunched
+	instCtx              sync.Map        // host.Instance -> context size (-c) it was launched with
 	tuned                map[string]TuningEntry
 	tuningMu             sync.Mutex
 	tuningActiveModel    string
@@ -541,6 +545,7 @@ func NewWithOpts(h host.Host, dirs []string, opts ...Option) (*Supervisor, error
 		modelsList:       models,
 		instances:        make(map[string]*residentInstance),
 		loading:          make(map[string]*pendingInstance),
+		crashed:          make(map[string]bool),
 		tuned:            make(map[string]TuningEntry),
 		cachePath:        defaultCachePath,
 		tuningBudget:     defaultBudget,
@@ -967,6 +972,9 @@ func (s *Supervisor) Close() error {
 		errs = append(errs, errors.New("timed out waiting for rescan goroutine to exit"))
 	}
 
+	if len(instancesToStop) > 0 {
+		slog.Info("stopping instances", "reason", "shutdown", "count", len(instancesToStop))
+	}
 	for _, inst := range instancesToStop {
 		if err := stopInstance(context.Background(), inst, 10*time.Second); err != nil {
 			errs = append(errs, fmt.Errorf("stopping instance: %w", err))
@@ -1112,10 +1120,14 @@ type openAIErrorResponse struct {
 func writeOpenAIError(w http.ResponseWriter, status int, message, param, code string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
+	errType := "invalid_request_error"
+	if status >= 500 {
+		errType = "server_error"
+	}
 	_ = json.NewEncoder(w).Encode(openAIErrorResponse{
 		Error: openAIErrorDetail{
 			Message: message,
-			Type:    "invalid_request_error",
+			Type:    errType,
 			Param:   param,
 			Code:    code,
 		},
@@ -1515,6 +1527,14 @@ func (s *Supervisor) getOrLaunchInstance(ctx context.Context, m Model) (host.Ins
 			}
 		}()
 
+		s.mu.Lock()
+		relaunch := s.crashed[m.ID]
+		delete(s.crashed, m.ID)
+		s.mu.Unlock()
+		if relaunch {
+			slog.Info("relaunching instance after crash", "model_id", m.ID)
+		}
+
 		newInst, err := s.launchInstance(loadCtx, m)
 
 		s.mu.Lock()
@@ -1545,6 +1565,7 @@ func (s *Supervisor) getOrLaunchInstance(ctx context.Context, m Model) (host.Ins
 					}
 				} else {
 					s.instances[m.ID] = resInst
+					go s.watchForCrash(m.ID, resInst)
 				}
 			}
 		}
@@ -1561,6 +1582,24 @@ func (s *Supervisor) getOrLaunchInstance(ctx context.Context, m Model) (host.Ins
 		return resInst.inst, func() { resInst.release(s) }, nil
 	}
 }
+
+// watchForCrash logs, and remembers for the relaunch message, an Instance that
+// exits on its own rather than because the Supervisor stopped it.
+func (s *Supervisor) watchForCrash(modelID string, ri *residentInstance) {
+	<-ri.inst.Done()
+	ri.mu.Lock()
+	stoppedByUs := ri.stopped
+	ri.mu.Unlock()
+	if stoppedByUs {
+		return
+	}
+	err := ri.inst.Err()
+	slog.Warn("instance crashed", "model_id", modelID, "oom", host.IsOOM(err), "err", err)
+	s.mu.Lock()
+	s.crashed[modelID] = true
+	s.mu.Unlock()
+}
+
 func (s *Supervisor) evictLRULocked() {
 	var lruID string
 	var lruInst *residentInstance
@@ -1576,6 +1615,7 @@ func (s *Supervisor) evictLRULocked() {
 	}
 
 	if lruInst != nil {
+		slog.Info("evicting least recently used instance", "model_id", lruID, "max_instances", s.maxInstances)
 		delete(s.instances, lruID)
 		lruInst.mu.Lock()
 		lruInst.draining = true
@@ -1600,6 +1640,9 @@ func (s *Supervisor) evictAllResidentInstances() {
 	}
 	s.mu.Unlock()
 
+	if len(toStop) > 0 {
+		slog.Info("stopping resident instances", "reason", "tuning", "count", len(toStop))
+	}
 	for _, inst := range toStop {
 		_ = stopInstance(context.Background(), inst, 5*time.Second)
 	}
@@ -1626,8 +1669,11 @@ func (s *Supervisor) launchConfig(lifeCtx, waitCtx context.Context, m Model, cfg
 	}
 	argv = append(argv, extra...)
 
+	launchedAt := time.Now()
+	slog.Info("launching instance", "model_id", m.ID, "ctx", cfg.CtxLen, "offload", cfg.Offload, "slots", s.resolveSlots(m))
 	newInst, err := s.host.Launch(lifeCtx, argv)
 	if err != nil {
+		slog.Warn("instance launch failed", "model_id", m.ID, "err", err)
 		return nil, fmt.Errorf("failed to launch instance: %w", err)
 	}
 
@@ -1636,9 +1682,18 @@ func (s *Supervisor) launchConfig(lifeCtx, waitCtx context.Context, m Model, cfg
 
 	if err := newInst.WaitReady(readyCtx); err != nil {
 		_ = stopInstance(context.Background(), newInst, 5*time.Second)
+		slog.Warn("instance failed to become ready", "model_id", m.ID, "ctx", cfg.CtxLen, "offload", cfg.Offload,
+			"oom", host.IsOOM(err), "err", err)
 		return nil, fmt.Errorf("instance failed readiness: %w", err)
 	}
 
+	s.instCtx.Store(newInst, cfg.CtxLen)
+	go func() {
+		<-newInst.Done()
+		s.instCtx.Delete(newInst)
+	}()
+	slog.Info("instance ready", "model_id", m.ID, "ctx", cfg.CtxLen, "offload", cfg.Offload,
+		"startup", time.Since(launchedAt).Round(time.Millisecond))
 	return newInst, nil
 }
 
@@ -1692,14 +1747,21 @@ func (s *Supervisor) proveInstance(ctx context.Context, m Model, inst host.Insta
 // fails the Instance is stopped and the error returned.
 func (s *Supervisor) launchProven(lifeCtx, waitCtx context.Context, m Model, cfg tunableFlags) (host.Instance, error) {
 	inst, err := s.launchConfig(lifeCtx, waitCtx, m, cfg)
+	if err == nil {
+		if err = s.proveInstance(waitCtx, m, inst); err != nil {
+			_ = stopInstance(context.Background(), inst, 5*time.Second)
+			inst = nil
+		}
+	}
+	outcome := "ok"
 	if err != nil {
-		return nil, err
+		outcome = "failed"
+		if host.IsOOM(err) {
+			outcome = "out of memory"
+		}
 	}
-	if err := s.proveInstance(waitCtx, m, inst); err != nil {
-		_ = stopInstance(context.Background(), inst, 5*time.Second)
-		return nil, err
-	}
-	return inst, nil
+	slog.Info("tuning step", "model_id", m.ID, "ctx", cfg.CtxLen, "offload", cfg.Offload, "outcome", outcome)
+	return inst, err
 }
 
 func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, error) {
@@ -1725,6 +1787,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 		s.mu.Unlock()
 	}()
 
+	slog.Info("tuning started", "model_id", m.ID, "budget", budget)
 	s.evictAllResidentInstances()
 
 	ctxLen := m.ContextLength
@@ -1786,6 +1849,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 		}
 		s.mu.Lock()
 		s.tuned[m.ID] = entry
+		slog.Info("tuning result", "model_id", m.ID, "ctx", entry.ResultingCtx, "offload", entry.Offload, "elapsed", time.Since(now).Round(time.Millisecond))
 		s.saveTuningCacheLocked()
 		s.mu.Unlock()
 
@@ -1824,6 +1888,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			}
 			s.mu.Lock()
 			s.tuned[m.ID] = entry
+			slog.Info("tuning result", "model_id", m.ID, "ctx", entry.ResultingCtx, "offload", entry.Offload, "elapsed", time.Since(now).Round(time.Millisecond))
 			s.saveTuningCacheLocked()
 			s.mu.Unlock()
 			return inst, nil
@@ -1919,6 +1984,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			}
 			s.mu.Lock()
 			s.tuned[m.ID] = entry
+			slog.Info("tuning result", "model_id", m.ID, "ctx", entry.ResultingCtx, "offload", entry.Offload, "elapsed", time.Since(now).Round(time.Millisecond))
 			s.saveTuningCacheLocked()
 			s.mu.Unlock()
 			return finalInst, nil

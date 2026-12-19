@@ -362,3 +362,18 @@ func (s *syncBuffer) String() string {
 	defer s.mu.Unlock()
 	return s.b.String()
 }
+
+// K12: a hard kill of hakari must not leave llama-server running.
+func TestE2E_SIGKILLOfHakariLeavesNoOrphans(t *testing.T) {
+	p := startHakari(t)
+	p.mustChat()
+	live := p.alivePids()
+	if len(live) != 1 {
+		t.Fatalf("want 1 live llama-server, got %v", live)
+	}
+	if err := p.cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	<-p.done
+	eventually(t, 5*time.Second, "llama-server to die with hakari", func() bool { return !alive(live[0]) })
+}

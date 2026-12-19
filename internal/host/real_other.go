@@ -10,6 +10,14 @@ import (
 	"strings"
 )
 
+// configureChild is a no-op off Linux: there is no portable equivalent of
+// Pdeathsig, so after a SIGKILL of hakari (macOS) or a hard kill (Windows) a
+// llama-server child can survive and must be stopped by hand. Graceful
+// shutdown (SIGINT/SIGTERM) still stops children everywhere.
+func configureChild(cmd *exec.Cmd) {}
+
+func startCmd(cmd *exec.Cmd) error { return cmd.Start() }
+
 func detectSystemMemory() (int64, error) {
 	if runtime.GOOS == "darwin" {
 		cmd := exec.Command("sysctl", "-n", "hw.memsize")

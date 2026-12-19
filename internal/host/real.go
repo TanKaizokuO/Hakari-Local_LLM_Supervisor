@@ -194,8 +194,9 @@ func (r *RealHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 		return nil, fmt.Errorf("creating stderr pipe: %w", err)
 	}
 	cmd.Stderr = pw
+	configureChild(cmd)
 
-	if err := cmd.Start(); err != nil {
+	if err := startCmd(cmd); err != nil {
 		_ = pr.Close()
 		_ = pw.Close()
 		return nil, fmt.Errorf("starting subprocess %s: %w", finalArgv[0], err)

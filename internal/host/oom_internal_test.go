@@ -18,6 +18,9 @@ func TestIsOOMFailure_RealLlamaCppMessages(t *testing.T) {
 		"terminate called after throwing an instance of 'std::bad_alloc'",
 		"warning: not enough memory",
 		"mmap: Cannot allocate memory",
+		"/home/runner/work/llama.cpp/llama.cpp/ggml/src/ggml-backend.cpp:2518: GGML_ASSERT(sched->context_buffer != NULL) failed",
+		// llama-server under `ulimit -v`: pthread_create fails, then abort.
+		"terminate called after throwing an instance of 'std::system_error'\n  what():  Resource temporarily unavailable",
 	}
 	for _, msg := range oom {
 		if !isOOMFailure(errors.New("exit status 1"), "info\n"+msg+"\nmore") {
@@ -31,6 +34,9 @@ func TestIsOOMFailure_RealLlamaCppMessages(t *testing.T) {
 		"failed to allocate a slot for the request",
 		"srv  log_server_r: request: POST /v1/chat/completions 127.0.0.1 200",
 		"error: unknown argument: --foo",
+		"ggml-backend.cpp:100: GGML_ASSERT(buffer != NULL) failed",
+		"what():  Resource temporarily unavailable",
+		"terminate called after throwing an instance of 'std::runtime_error'\n  what():  bad thing",
 		"",
 	}
 	for _, msg := range notOOM {

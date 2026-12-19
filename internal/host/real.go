@@ -374,6 +374,9 @@ var oomPatterns = []string{
 	"alloc_buffer: failed to allocate",
 	"failed to allocate buffer of size",
 	"cannot allocate memory",
+	// ggml aborts here when the allocation of its scheduler's context buffer
+	// fails, which only happens when memory is exhausted.
+	"ggml_assert(sched->context_buffer != null)",
 	"erroroutofdevicememory",
 	"erroroutofhostmemory",
 	"oom-killer",
@@ -382,6 +385,13 @@ var oomPatterns = []string{
 // oomBuffersRE matches e.g. "failed to allocate compute pp buffers" and
 // "failed to allocate compute buffers" (llama_init_from_model / sched_reserve).
 var oomBuffersRE = regexp.MustCompile(`failed to allocate [^\n]*\bbuffers?\b`)
+
+// threadExhaustionRE matches the abort llama-server dies with when it cannot
+// create a thread because address space or memory is exhausted (for example
+// under `ulimit -v`): "terminate called after throwing an instance of
+// 'std::system_error'" followed by "what(): Resource temporarily unavailable".
+// Each message alone is too generic to count, so both must appear.
+var threadExhaustionRE = regexp.MustCompile(`(?s)std::system_error.{0,200}resource temporarily unavailable`)
 
 // lineIsOOM reports whether one stderr line (any case) is an out-of-memory
 // message.
@@ -399,7 +409,7 @@ func isOOMFailure(waitErr error, stderr string) bool {
 	if isOOMSignal(waitErr) {
 		return true
 	}
-	return lineIsOOM(stderr)
+	return lineIsOOM(stderr) || threadExhaustionRE.MatchString(strings.ToLower(stderr))
 }
 
 func prepareArgv(argv []string) ([]string, int, error) {

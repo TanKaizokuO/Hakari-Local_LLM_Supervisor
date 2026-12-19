@@ -144,7 +144,16 @@ func (f *FakeHost) LastLaunch() []string {
 }
 
 // Launch starts an in-process httptest.Server representing a llama-server Instance.
+//
+// Like RealHost (exec.CommandContext), the fake ties the Instance to ctx: when
+// ctx is cancelled the Instance is killed and Err reports the failure. Callers
+// must therefore launch long-lived Instances with a context that outlives
+// requests and tuning budgets, and a test with a cancelled ctx can observe
+// the death.
 func (f *FakeHost) Launch(ctx context.Context, argv []string) (Instance, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	cp := make([]string, len(argv))
 	copy(cp, argv)
@@ -180,6 +189,14 @@ func (f *FakeHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 	f.mu.Lock()
 	f.instances = append(f.instances, inst)
 	f.mu.Unlock()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			inst.terminate(&ProcessError{ExitCode: -1, Err: fmt.Errorf("killed: launch context done: %w", ctx.Err())})
+		case <-done:
+		}
+	}()
 
 	return inst, nil
 }
@@ -238,7 +255,19 @@ type fakeInstance struct {
 	url    *url.URL
 	done   chan struct{}
 	once   sync.Once
+	mu     sync.Mutex
 	err    error
+}
+
+// terminate shuts the fake server down once, recording err as the exit error.
+func (fi *fakeInstance) terminate(err error) {
+	fi.once.Do(func() {
+		fi.mu.Lock()
+		fi.err = err
+		fi.mu.Unlock()
+		fi.server.Close()
+		close(fi.done)
+	})
 }
 
 func (fi *fakeInstance) WaitReady(ctx context.Context) error {
@@ -262,10 +291,7 @@ func (fi *fakeInstance) ObservedAllocation() Allocation {
 }
 
 func (fi *fakeInstance) Stop(ctx context.Context) error {
-	fi.once.Do(func() {
-		fi.server.Close()
-		close(fi.done)
-	})
+	fi.terminate(nil)
 	return nil
 }
 
@@ -274,5 +300,7 @@ func (fi *fakeInstance) Done() <-chan struct{} {
 }
 
 func (fi *fakeInstance) Err() error {
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
 	return fi.err
 }

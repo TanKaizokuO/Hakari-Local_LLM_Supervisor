@@ -493,7 +493,13 @@ type Supervisor struct {
 	rescanCtx            context.Context
 	rescanCancel         context.CancelFunc
 	rescanWG             sync.WaitGroup
-	closed               bool
+	// lifeCtx is the context every long-lived Instance is launched with. The
+	// Host kills an Instance whose launch context is cancelled, so it must
+	// never be a request's context or a tuning budget: an Instance outlives
+	// both. It is cancelled only by Close, after instances are stopped.
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+	closed     bool
 }
 
 // New builds a Supervisor by scanning the configured directories for Models.
@@ -543,6 +549,7 @@ func NewWithOpts(h host.Host, dirs []string, opts ...Option) (*Supervisor, error
 		rescanInterval:   30 * time.Second,
 	}
 	s.rescanCtx, s.rescanCancel = context.WithCancel(context.Background())
+	s.lifeCtx, s.lifeCancel = context.WithCancel(context.Background())
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -953,6 +960,8 @@ func (s *Supervisor) Close() error {
 			errs = append(errs, errors.New("timed out waiting for in-flight load to stop"))
 		}
 	}
+
+	s.lifeCancel()
 
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -1467,7 +1476,14 @@ func (s *Supervisor) evictAllResidentInstances() {
 	}
 }
 
-func (s *Supervisor) launchConfig(loadCtx context.Context, m Model, cfg tunableFlags) (host.Instance, error) {
+// launchConfig starts an Instance and waits for it to become ready.
+//
+// lifeCtx governs the Instance's lifetime (the Host kills the process when it
+// is cancelled); waitCtx bounds only the wait for readiness. They are separate
+// so that a request's context or a tuning budget can abort a launch without
+// being what keeps a successful Instance alive. Whenever readiness fails or
+// waitCtx ends, the Instance is stopped here, so an expired probe never leaks.
+func (s *Supervisor) launchConfig(lifeCtx, waitCtx context.Context, m Model, cfg tunableFlags) (host.Instance, error) {
 	argv := []string{
 		"llama-server",
 		flagModelShort, m.Path,
@@ -1477,12 +1493,12 @@ func (s *Supervisor) launchConfig(loadCtx context.Context, m Model, cfg tunableF
 	}
 	argv = append(argv, s.resolveArgv(m)...)
 
-	newInst, err := s.host.Launch(loadCtx, argv)
+	newInst, err := s.host.Launch(lifeCtx, argv)
 	if err != nil {
 		return nil, fmt.Errorf("failed to launch instance: %w", err)
 	}
 
-	readyCtx, cancel := context.WithTimeout(loadCtx, 30*time.Second)
+	readyCtx, cancel := context.WithTimeout(waitCtx, 30*time.Second)
 	defer cancel()
 
 	if err := newInst.WaitReady(readyCtx); err != nil {
@@ -1559,7 +1575,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			defer launchCancel()
 		}
 
-		finalInst, err := s.launchConfig(launchCtx, m, fallbackCfg)
+		finalInst, err := s.launchConfig(s.lifeCtx, launchCtx, m, fallbackCfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to launch conservative fallback configuration after budget exhaustion: %w", err)
 		}
@@ -1600,7 +1616,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 		s.tuningProbeCount++
 		s.mu.Unlock()
 
-		inst, err := s.launchConfig(budgetCtx, m, cfg)
+		inst, err := s.launchConfig(s.lifeCtx, budgetCtx, m, cfg)
 		if err == nil {
 			entry := TuningEntry{
 				ModelID:      m.ID,
@@ -1653,7 +1669,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			s.tuningProbeCount++
 			s.mu.Unlock()
 
-			probeInst, err := s.launchConfig(budgetCtx, m, cfg)
+			probeInst, err := s.launchConfig(budgetCtx, budgetCtx, m, cfg)
 
 			if err == nil {
 				bestCfg = cfg
@@ -1682,7 +1698,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 			s.tuningProbeCount++
 			s.mu.Unlock()
 
-			finalInst, err := s.launchConfig(budgetCtx, m, bestCfg)
+			finalInst, err := s.launchConfig(s.lifeCtx, budgetCtx, m, bestCfg)
 			if err != nil {
 				if budgetCtx.Err() != nil {
 					if loadCtx.Err() != nil {
@@ -1716,7 +1732,7 @@ func (s *Supervisor) tune(loadCtx context.Context, m Model) (host.Instance, erro
 
 func (s *Supervisor) launchInstance(loadCtx context.Context, m Model) (host.Instance, error) {
 	if cfg, ok := s.resolvePin(m); ok {
-		return s.launchConfig(loadCtx, m, cfg)
+		return s.launchConfig(s.lifeCtx, loadCtx, m, cfg)
 	}
 
 	s.mu.RLock()
@@ -1736,7 +1752,7 @@ func (s *Supervisor) launchInstance(loadCtx context.Context, m Model) (host.Inst
 			entry.RequestedCtx == reqCtx &&
 			entry.KVCacheType == "f16" {
 			cfg := tunableFlags{CtxLen: entry.ResultingCtx, Offload: entry.Offload}
-			return s.launchConfig(loadCtx, m, cfg)
+			return s.launchConfig(s.lifeCtx, loadCtx, m, cfg)
 		}
 		s.mu.Lock()
 		delete(s.tuned, m.ID)

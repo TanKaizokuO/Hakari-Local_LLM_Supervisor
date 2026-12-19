@@ -246,20 +246,19 @@ func (s *Supervisor) handleAPIEmbed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lease := &instanceLease{inst: inst, rel: release}
+	defer lease.Release()
 	if keepAliveSet && ttl == 0 {
-		s.mu.Lock()
-		resInst := s.instances[model.ID]
-		s.mu.Unlock()
-		if resInst != nil {
-			defer func() {
-				release()
+		// Looked up at exit: the Instance may have been replaced by a retry.
+		defer func() {
+			s.mu.Lock()
+			resInst := s.instances[model.ID]
+			s.mu.Unlock()
+			if resInst != nil {
+				lease.Release()
 				go resInst.drainAndStop(context.Background(), s, "keep_alive=0")
-			}()
-		} else {
-			defer release()
-		}
-	} else {
-		defer release()
+			}
+		}()
 	}
 
 	input := req.Input
@@ -276,15 +275,7 @@ func (s *Supervisor) handleAPIEmbed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	childURL := inst.URL().String() + "/v1/embeddings"
-	childReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, childURL, bytes.NewReader(openAIReqBody))
-	if err != nil {
-		writeOllamaError(w, http.StatusInternalServerError, "failed to create child request")
-		return
-	}
-	childReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(childReq)
+	resp, err := s.doChildRequest(r.Context(), model, lease, "/v1/embeddings", openAIReqBody)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
@@ -528,18 +519,20 @@ func (s *Supervisor) serveOllamaCompletion(
 		writeOllamaError(w, status, err.Error())
 		return
 	}
-	defer release()
+	lease := &instanceLease{inst: inst, rel: release}
+	defer lease.Release()
 	loadDuration := time.Since(loadStart)
 
 	if ttl, ok := parseKeepAlive(rawKeepAlive); ok && ttl == 0 {
-		s.mu.Lock()
-		resInst := s.instances[model.ID]
-		s.mu.Unlock()
-		if resInst != nil {
-			defer func() {
+		// Looked up at exit: the Instance may have been replaced by a retry.
+		defer func() {
+			s.mu.Lock()
+			resInst := s.instances[model.ID]
+			s.mu.Unlock()
+			if resInst != nil {
 				go resInst.drainAndStop(context.Background(), s, "keep_alive=0")
-			}()
-		}
+			}
+		}()
 	}
 	openAIMessages := make([]map[string]string, len(messages))
 	for i, m := range messages {
@@ -577,16 +570,8 @@ func (s *Supervisor) serveOllamaCompletion(
 		return
 	}
 
-	childURL := inst.URL().String() + "/v1/chat/completions"
-	childReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, childURL, bytes.NewReader(reqBytes))
-	if err != nil {
-		writeOllamaError(w, http.StatusInternalServerError, "failed to create child request")
-		return
-	}
-	childReq.Header.Set("Content-Type", "application/json")
-
 	startTime := time.Now()
-	resp, err := http.DefaultClient.Do(childReq)
+	resp, err := s.doChildRequest(r.Context(), model, lease, "/v1/chat/completions", reqBytes)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
@@ -772,5 +757,26 @@ func (s *Supervisor) serveOllamaCompletion(
 				EvalDuration:       evalDuration.Nanoseconds(),
 			})
 		}
+	}
+}
+
+// doChildRequest POSTs body to path on the leased Instance. If the Instance
+// died just before answering, so no response (and nothing to the client) has
+// been produced, it retries once on a fresh Instance and updates the lease.
+func (s *Supervisor) doChildRequest(ctx context.Context, m Model, lease *instanceLease, path string, body []byte) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, lease.inst.URL().String()+path, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			return resp, nil
+		}
+		if attempt == 0 && s.reacquireAfterDeath(ctx, m, lease, err) {
+			continue
+		}
+		return nil, err
 	}
 }

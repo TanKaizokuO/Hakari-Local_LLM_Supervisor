@@ -377,3 +377,35 @@ func TestE2E_SIGKILLOfHakariLeavesNoOrphans(t *testing.T) {
 	<-p.done
 	eventually(t, 5*time.Second, "llama-server to die with hakari", func() bool { return !alive(live[0]) })
 }
+
+// K13: requests that arrive just after an instance died are retried
+// transparently, so none of them sees a 503.
+func TestE2E_ConcurrentRequestsRightAfterCrashAllSucceed(t *testing.T) {
+	e := newEnv(t, setup{pin: true})
+	e.mustChat()
+	first := e.alivePids()
+	if len(first) != 1 {
+		t.Fatalf("want 1 live llama-server, got %v", first)
+	}
+	if err := syscall.Kill(first[0], syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 4
+	codes := make([]int, n)
+	bodies := make([]string, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			codes[i], bodies[i] = e.chat() // straight away, no wait for the crash to be noticed
+		}(i)
+	}
+	wg.Wait()
+	for i := range codes {
+		if codes[i] != http.StatusOK {
+			t.Errorf("request %d: status %d: %s", i, codes[i], bodies[i])
+		}
+	}
+}

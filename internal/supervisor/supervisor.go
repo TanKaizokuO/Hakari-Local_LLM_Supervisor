@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/TanKaizokuO/Hakari-Local_LLM_Supervisor/internal/host"
@@ -1200,23 +1202,123 @@ func (s *Supervisor) handleV1OpenAIProxy(w http.ResponseWriter, r *http.Request)
 		writeOpenAIError(w, status, err.Error(), "", code)
 		return
 	}
-	defer release()
+	lease := &instanceLease{inst: inst, rel: release}
+	defer lease.Release()
 
-	proxy := &httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL.Scheme = inst.URL().Scheme
-			req.URL.Host = inst.URL().Host
-		},
-		FlushInterval: -1,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if errors.Is(err, context.Canceled) {
-				return
-			}
-			writeOpenAIError(w, http.StatusServiceUnavailable, fmt.Sprintf("proxy error: %v", err), "", "service_unavailable")
-		},
+	// The upstream request is replayable (the body is buffered), so a request
+	// that hits an Instance that died a moment ago is retried once on a fresh
+	// Instance, but only while nothing has reached the client.
+	for attempt := 0; ; attempt++ {
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		tw := &trackingWriter{ResponseWriter: w}
+		var proxyErr error
+		target := lease.inst.URL()
+		proxy := &httputil.ReverseProxy{
+			Director: func(req *http.Request) {
+				req.URL.Scheme = target.Scheme
+				req.URL.Host = target.Host
+			},
+			FlushInterval: -1,
+			ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
+				proxyErr = err
+			},
+		}
+		proxy.ServeHTTP(tw, r)
+		if proxyErr == nil || errors.Is(proxyErr, context.Canceled) {
+			return
+		}
+		if attempt == 0 && !tw.started && s.reacquireAfterDeath(r.Context(), model, lease, proxyErr) {
+			continue
+		}
+		writeOpenAIError(w, http.StatusServiceUnavailable, fmt.Sprintf("proxy error: %v", proxyErr), "", "service_unavailable")
+		return
 	}
-	proxy.ServeHTTP(w, r)
 }
+
+// instanceLease is a held reference to a resident Instance. It can be swapped
+// for a fresh Instance when the first one died before answering.
+type instanceLease struct {
+	inst host.Instance
+	rel  func()
+}
+
+// Release gives the Instance back; it is safe to call more than once.
+func (l *instanceLease) Release() {
+	if rel := l.rel; rel != nil {
+		l.rel = nil
+		rel()
+	}
+}
+
+// instanceDeathGrace is how long a failed request waits for the Instance it
+// used to be reported dead before concluding the failure was something else.
+const instanceDeathGrace = 2 * time.Second
+
+// isTransientConnErr reports whether err means the connection to the
+// Instance was refused or dropped before any response arrived.
+func isTransientConnErr(err error) bool {
+	var opErr *net.OpError // dial/read/write failures, including a closed pooled connection
+	return errors.As(err, &opErr) ||
+		// net/http's unexported errServerClosedIdle: the pooled connection was
+		// closed by the peer before the request was written.
+		strings.Contains(err.Error(), "server closed idle connection") ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// reacquireAfterDeath swaps the lease for a live Instance (relaunching it if
+// needed) when err is a dropped connection and the Instance behind it has
+// died. It never concludes the request is replayable by itself: callers must
+// only use it while nothing has been sent to the client. It reports whether
+// the lease now holds a fresh Instance.
+func (s *Supervisor) reacquireAfterDeath(ctx context.Context, m Model, l *instanceLease, err error) bool {
+	if ctx.Err() != nil || !isTransientConnErr(err) {
+		return false
+	}
+	select {
+	case <-l.inst.Done():
+	case <-time.After(instanceDeathGrace):
+		return false // the Instance is alive: this was not a death, do not replay
+	case <-ctx.Done():
+		return false
+	}
+	l.Release()
+	inst, rel, e := s.getOrLaunchInstance(ctx, m)
+	if e != nil {
+		return false
+	}
+	l.inst, l.rel = inst, rel
+	return true
+}
+
+// trackingWriter records whether any part of the response reached the client.
+type trackingWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (t *trackingWriter) WriteHeader(code int) {
+	t.started = true
+	t.ResponseWriter.WriteHeader(code)
+}
+
+func (t *trackingWriter) Write(b []byte) (int, error) {
+	t.started = true
+	return t.ResponseWriter.Write(b)
+}
+
+func (t *trackingWriter) Flush() {
+	t.started = true // a flush commits the headers
+	if f, ok := t.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (t *trackingWriter) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 
 func (s *Supervisor) resolveTTLLocked(modelID string) time.Duration {
 	if ttl, ok := s.modelTTLs[modelID]; ok {

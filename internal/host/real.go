@@ -27,6 +27,47 @@ type RealHost struct {
 	acceleratorDetector func() ([]Accelerator, error)
 	systemMemoryReader  func() (int64, error)
 	llamaBuildIDReader  func() (string, error)
+	llamaServerPath     string
+}
+
+// DefaultLlamaServer is the llama-server command looked up on PATH when no
+// explicit location is configured.
+const DefaultLlamaServer = "llama-server"
+
+// ErrLlamaServerNotFound is returned when no llama-server binary can be found.
+var ErrLlamaServerNotFound = errors.New("llama-server not found")
+
+// WithLlamaServerPath sets the llama-server binary to run: an absolute or
+// relative path, or a command name looked up on PATH. Empty means the default,
+// "llama-server" on PATH. Every place that runs the binary (launching
+// Instances and the build fingerprint) uses it.
+func WithLlamaServerPath(path string) Option {
+	return func(r *RealHost) {
+		r.llamaServerPath = path
+	}
+}
+
+// ResolveLlamaServer returns the absolute path of the llama-server binary that
+// will be run, or an error wrapping ErrLlamaServerNotFound that tells the
+// operator how to fix it.
+func (r *RealHost) ResolveLlamaServer() (string, error) {
+	name := r.llamaServerPath
+	configured := name != ""
+	if !configured {
+		name = DefaultLlamaServer
+	}
+	path, err := exec.LookPath(name)
+	if err != nil {
+		hint := "put llama-server on PATH, or set -llama-server / HAKARI_LLAMA_SERVER to its path"
+		if configured {
+			return "", fmt.Errorf("%w: %q is not an executable file (%v); %s", ErrLlamaServerNotFound, name, err, hint)
+		}
+		return "", fmt.Errorf("%w on PATH; %s", ErrLlamaServerNotFound, hint)
+	}
+	if abs, absErr := filepath.Abs(path); absErr == nil {
+		path = abs
+	}
+	return path, nil
 }
 
 // Option configures a RealHost.
@@ -100,7 +141,11 @@ func (r *RealHost) llamaBuildID() string {
 			return id
 		}
 	}
-	return detectLlamaServerBuildID()
+	path, err := r.ResolveLlamaServer()
+	if err != nil {
+		return "unknown"
+	}
+	return detectLlamaServerBuildID(path)
 }
 
 // Fingerprint returns a stable identifier for the host hardware.
@@ -127,6 +172,16 @@ func (r *RealHost) Launch(ctx context.Context, argv []string) (Instance, error) 
 	finalArgv, port, err := prepareArgv(argv)
 	if err != nil {
 		return nil, fmt.Errorf("preparing argv: %w", err)
+	}
+
+	// The logical command "llama-server" runs the configured binary. Any
+	// other argv[0] is an explicit executable and is used as given.
+	if finalArgv[0] == DefaultLlamaServer {
+		bin, err := r.ResolveLlamaServer()
+		if err != nil {
+			return nil, err
+		}
+		finalArgv[0] = bin
 	}
 
 	cmd := exec.CommandContext(ctx, finalArgv[0], finalArgv[1:]...)
@@ -274,9 +329,8 @@ func detectAccelerators() ([]Accelerator, error) {
 	return []Accelerator{}, nil
 }
 
-func detectLlamaServerBuildID() string {
-	path, err := exec.LookPath("llama-server")
-	if err != nil || path == "" {
+func detectLlamaServerBuildID(path string) string {
+	if path == "" {
 		return "unknown"
 	}
 

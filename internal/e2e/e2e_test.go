@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -265,7 +266,7 @@ type proc struct {
 	*env
 	cmd  *exec.Cmd
 	addr string
-	log  *bytes.Buffer
+	log  *syncBuffer
 	done chan struct{}
 }
 
@@ -283,6 +284,13 @@ func freeAddr(t *testing.T) string {
 // with extra flags, and waits for /health.
 func startHakari(t *testing.T, extraArgs ...string) *proc {
 	t.Helper()
+	return startHakariEnv(t, nil, extraArgs...)
+}
+
+// startHakariEnv is startHakari with extra KEY=VALUE environment entries for
+// the hakari process (later entries override the inherited environment).
+func startHakariEnv(t *testing.T, extraEnv []string, extraArgs ...string) *proc {
+	t.Helper()
 	e := newEnv(t, setup{pin: true})
 	// The in-process supervisor made by newEnv is only used for its layout.
 	e.srv.Close()
@@ -294,7 +302,8 @@ func startHakari(t *testing.T, extraArgs ...string) *proc {
 		"-config", filepath.Join(root, "config.json"), "-rescan-interval", "0"}, extraArgs...)
 	args = append(args, filepath.Join(root, "models"))
 	cmd := exec.Command(filepath.Join(binDir, "hakari"), args...)
-	log := &bytes.Buffer{}
+	cmd.Env = append(os.Environ(), extraEnv...)
+	log := &syncBuffer{}
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -333,4 +342,23 @@ func TestE2E_SIGTERMStopsHakariAndItsChildren(t *testing.T) {
 		t.Fatalf("hakari exit: %v\n%s", p.cmd.ProcessState, p.log)
 	}
 	eventually(t, 5*time.Second, "no orphan llama-server", func() bool { return len(p.alivePids()) == 0 })
+}
+
+// syncBuffer is a bytes.Buffer safe for use as a process's output while the
+// test reads it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }

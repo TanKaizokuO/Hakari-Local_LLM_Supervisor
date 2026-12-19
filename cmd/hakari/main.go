@@ -26,6 +26,10 @@ import (
 // authentication, so exposing it beyond the machine has to be deliberate.
 const defaultAddr = "127.0.0.1:11434"
 
+// llamaServerEnv names the environment variable that sets the llama-server
+// path; the -llama-server flag takes precedence over it.
+const llamaServerEnv = "HAKARI_LLAMA_SERVER"
+
 func main() {
 	if err := runCLI(context.Background(), os.Args, os.Stdout); err != nil {
 		slog.Error("command failed", "err", err)
@@ -43,6 +47,8 @@ type serverOptions struct {
 	MaxInstances   int
 	Slots          int
 	Dirs           []string
+	// LlamaServer is the llama-server binary; empty means "llama-server" on PATH.
+	LlamaServer string
 }
 
 func runCLI(parentCtx context.Context, args []string, stdout io.Writer) error {
@@ -58,6 +64,7 @@ func runCLI(parentCtx context.Context, args []string, stdout io.Writer) error {
 	idleTTL := fs.Duration("idle-ttl", 5*time.Minute, "default idle TTL for resident instances")
 	rescanInterval := fs.Duration("rescan-interval", 30*time.Second, "interval for periodic background directory rescans (0 disables)")
 	maxInstances := fs.Int("max-instances", 0, "maximum number of resident instances allowed (0 = uncapped)")
+	llamaServer := fs.String("llama-server", os.Getenv(llamaServerEnv), "path to the llama-server binary (default: $"+llamaServerEnv+", else llama-server on PATH)")
 	slots := fs.Int("slots", 1, "number of concurrent slots per instance")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -76,6 +83,7 @@ func runCLI(parentCtx context.Context, args []string, stdout io.Writer) error {
 		MaxInstances:   *maxInstances,
 		Slots:          *slots,
 		Dirs:           fs.Args(),
+		LlamaServer:    *llamaServer,
 	}
 	return runServer(parentCtx, opts)
 }
@@ -128,9 +136,30 @@ func resolveScanDirs(explicitDirs []string) []string {
 	return scanDirs
 }
 
+// checkLlamaServer reports which llama-server will be used. A binary the
+// operator named explicitly but that is not there is a startup error; a
+// missing default is only logged loudly, since it may be installed later and
+// each launch looks it up again.
+func checkLlamaServer(h *host.RealHost, explicit string) error {
+	path, err := h.ResolveLlamaServer()
+	if err != nil {
+		if explicit != "" {
+			return err
+		}
+		slog.Error("llama-server not found: model requests will fail until it is installed",
+			"err", err)
+		return nil
+	}
+	slog.Info("using llama-server", "path", path)
+	return nil
+}
+
 func runServer(parentCtx context.Context, opts serverOptions) error {
 	scanDirs := resolveScanDirs(opts.Dirs)
-	h := host.New()
+	h := host.New(host.WithLlamaServerPath(opts.LlamaServer))
+	if err := checkLlamaServer(h, opts.LlamaServer); err != nil {
+		return err
+	}
 	sup, err := supervisor.NewWithOpts(h, scanDirs,
 		supervisor.WithCachePath(opts.CachePath),
 		supervisor.WithConfigFile(opts.ConfigPath),

@@ -91,3 +91,41 @@ func TestRealHost_LaunchWithoutBinaryFailsClearly(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// The --version answer is cached per binary (path, size, modification time):
+// repeated fingerprints do not re-run it, and a changed binary is re-read.
+func TestRealHost_BuildIDIsCachedPerBinaryVersion(t *testing.T) {
+	dir := t.TempDir()
+	counter := filepath.Join(dir, "runs")
+	script := func(version string) string {
+		return `if [ "$1" = "--version" ]; then echo run >> ` + counter + `; echo "version: ` + version + `"; exit 0; fi`
+	}
+	bin := writeScript(t, dir, "llama", script("one"))
+	h := host.New(
+		host.WithLlamaServerPath(bin),
+		host.WithAcceleratorDetector(func() ([]host.Accelerator, error) { return nil, nil }),
+		host.WithSystemMemoryReader(func() (int64, error) { return 1 << 30, nil }),
+	)
+	runs := func() int {
+		b, _ := os.ReadFile(counter)
+		return strings.Count(string(b), "run")
+	}
+
+	first := h.Fingerprint()
+	for i := 0; i < 5; i++ {
+		if h.Fingerprint() != first {
+			t.Fatal("fingerprint changed without the binary changing")
+		}
+	}
+	if n := runs(); n != 1 {
+		t.Fatalf("--version ran %d times for 6 fingerprints, want 1", n)
+	}
+
+	writeScript(t, dir, "llama", script("two-longer"))
+	if h.Fingerprint() == first {
+		t.Fatal("fingerprint did not change after the binary changed")
+	}
+	if n := runs(); n != 2 {
+		t.Fatalf("--version ran %d times after the binary changed, want 2", n)
+	}
+}

@@ -28,6 +28,16 @@ type RealHost struct {
 	systemMemoryReader  func() (int64, error)
 	llamaBuildIDReader  func() (string, error)
 	llamaServerPath     string
+
+	buildMu    sync.Mutex
+	buildCache map[buildKey]string
+}
+
+// buildKey identifies one version of a llama-server binary on disk.
+type buildKey struct {
+	path    string
+	size    int64
+	modTime time.Time
 }
 
 // DefaultLlamaServer is the llama-server command looked up on PATH when no
@@ -145,7 +155,24 @@ func (r *RealHost) llamaBuildID() string {
 	if err != nil {
 		return "unknown"
 	}
-	return detectLlamaServerBuildID(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		return detectLlamaServerBuildID(path)
+	}
+	// Running "llama-server --version" costs tens of milliseconds and the
+	// answer only changes when the binary does, so remember it per file version.
+	key := buildKey{path: path, size: info.Size(), modTime: info.ModTime()}
+	r.buildMu.Lock()
+	defer r.buildMu.Unlock()
+	if id, ok := r.buildCache[key]; ok {
+		return id
+	}
+	id := detectLlamaServerBuildID(path)
+	if r.buildCache == nil {
+		r.buildCache = make(map[buildKey]string)
+	}
+	r.buildCache[key] = id
+	return id
 }
 
 // Fingerprint returns a stable identifier for the host hardware.

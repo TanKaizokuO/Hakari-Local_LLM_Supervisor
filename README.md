@@ -396,3 +396,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
   an out-of-memory exit.
 - Tuning one model stops the other running instances while it measures.
 - Only Linux gets the kill-with-parent protection described above.
+
+## License
+
+[MIT](LICENSE).
